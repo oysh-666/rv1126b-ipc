@@ -42,6 +42,7 @@
 #include "lib/ota/ota_diff.h"
 #include "lib/ota/ota_pkg.h"
 #include "lib/ota/ota_md5.h"
+#include "tests/unit/ota/ota_test_pkg.h"
 #include "lib/ota/ota_verify.h"
 #include "lib/ota/ota_state.h"
 #include "lib/ota/ota_slot.h"
@@ -226,10 +227,10 @@ static int32_t make_prev_version(const char *str_src, const char *str_dst,
  * @param   str_out           输出差分包路径
  * @return  0 成功；-1 失败
  *
- * @note    ★ 本函数在测试里自己实现打包（不调 python 脚本），
- *          这样测试只依赖 bsdiff CLI，不依赖 python 工具链的正确性。
- *          格式正确性由 test_ota_pkg 覆盖。
- *          ⚠️ 但要与 build_ota_diff.py 保持一致：
+ * @note    ★ 测试侧负责生成 bsdiff 补丁并计算"还原后新镜像"的 MD5；
+ *          包头/加密格式由测试打包辅助器构造（其底层调用生产加密模块），
+ *          本测试聚焦 bsdiff 还原与差分编排。
+ *          ⚠️ 条目名与设备端约定一致：
  *             条目名 boot_diff/rootfs_diff，
  *             且 md5 字段是【还原后新镜像】的 MD5（不是补丁的）。
  */
@@ -246,6 +247,166 @@ static int32_t make_diff_pkg(const char *str_base_boot,
  * @note    条目顺序与 build_ota_diff.py 一致（uboot 在前），
  *          与设备端写入顺序也对齐 —— 三者必须一致才便于对照日志。
  */
+/**
+ * @brief   生成一个 bsdiff 补丁并读入内存
+ * @return  0 成功；-1 失败
+ */
+static int32_t diff_make_patch(const char *str_base, const char *str_new,
+                               const char *str_patch, uint8_t **ppu8_patch,
+                               uint32_t *pu32_patch_size)
+{
+    char     ac_cmd[1024];
+    int32_t  s32_n;
+    uint64_t u64_size;
+    FILE    *pst_file;
+    uint8_t *pu8_buf;
+
+    s32_n = snprintf(ac_cmd, sizeof(ac_cmd),
+                     "bsdiff %s %s %s 2>/dev/null",
+                     str_base, str_new, str_patch);
+    if ((s32_n < 0) || ((size_t)s32_n >= sizeof(ac_cmd)))
+    {
+        return -1;
+    }
+    if (0 != system(ac_cmd))
+    {
+        return -1;
+    }
+
+    u64_size = file_size_of(str_patch);
+    if ((0u == u64_size) || ((uint64_t)UINT32_MAX < u64_size))
+    {
+        return -1;
+    }
+
+    pu8_buf = (uint8_t *)malloc((size_t)u64_size);
+    if (NULL == pu8_buf)
+    {
+        return -1;
+    }
+    pst_file = fopen(str_patch, "rb");
+    if (NULL == pst_file)
+    {
+        free(pu8_buf);
+        return -1;
+    }
+    if ((size_t)u64_size != fread(pu8_buf, 1u, (size_t)u64_size, pst_file))
+    {
+        (void)fclose(pst_file);
+        free(pu8_buf);
+        return -1;
+    }
+    (void)fclose(pst_file);
+
+    *ppu8_patch = pu8_buf;
+    *pu32_patch_size = (uint32_t)u64_size;
+    return 0;
+}
+
+/**
+ * @brief   生成差分包公共实现
+ * @param   b_with_uboot  1 表示包含 uboot_diff，0 表示只含 boot/rootfs
+ * @return  0 成功；-1 失败
+ */
+static int32_t make_diff_pkg_common(const char *str_base_uboot,
+                                    const char *str_base_boot,
+                                    const char *str_base_rootfs,
+                                    const char *str_new_uboot,
+                                    const char *str_new_boot,
+                                    const char *str_new_rootfs,
+                                    const char *str_out, int32_t b_with_uboot)
+{
+    ota_test_item_t ast_items[3];
+    uint8_t        *apu8_patches[3] = { NULL, NULL, NULL };
+    uint32_t        au32_patch_size[3] = { 0u, 0u, 0u };
+    char            aastr_patch_path[3][512];
+    char            aastr_md5_hex[3][33];
+    uint8_t         au8_md5[16];
+    int32_t         s32_count = 0;
+    int32_t         s32_ret;
+
+    (void)snprintf(aastr_patch_path[0], sizeof(aastr_patch_path[0]),
+                   "%s.pu", str_out);
+    (void)snprintf(aastr_patch_path[1], sizeof(aastr_patch_path[1]),
+                   "%s.pb", str_out);
+    (void)snprintf(aastr_patch_path[2], sizeof(aastr_patch_path[2]),
+                   "%s.pr", str_out);
+
+    if (b_with_uboot)
+    {
+        if (0 != diff_make_patch(str_base_uboot, str_new_uboot,
+                                 aastr_patch_path[0], &apu8_patches[0],
+                                 &au32_patch_size[0]))
+        {
+            return -1;
+        }
+        if (0 != ota_md5_file(str_new_uboot, au8_md5))
+        {
+            free(apu8_patches[0]);
+            return -1;
+        }
+        ota_md5_to_hex(au8_md5, aastr_md5_hex[0]);
+        ast_items[s32_count].str_name = "uboot_diff";
+        ast_items[s32_count].pu8_data = apu8_patches[0];
+        ast_items[s32_count].u32_size = au32_patch_size[0];
+        ast_items[s32_count].str_md5_hex = aastr_md5_hex[0];
+        s32_count++;
+    }
+
+    if (0 != diff_make_patch(str_base_boot, str_new_boot,
+                             aastr_patch_path[1], &apu8_patches[1],
+                             &au32_patch_size[1]))
+    {
+        free(apu8_patches[0]);
+        return -1;
+    }
+    if (0 != ota_md5_file(str_new_boot, au8_md5))
+    {
+        free(apu8_patches[0]);
+        free(apu8_patches[1]);
+        return -1;
+    }
+    ota_md5_to_hex(au8_md5, aastr_md5_hex[1]);
+    ast_items[s32_count].str_name = "boot_diff";
+    ast_items[s32_count].pu8_data = apu8_patches[1];
+    ast_items[s32_count].u32_size = au32_patch_size[1];
+    ast_items[s32_count].str_md5_hex = aastr_md5_hex[1];
+    s32_count++;
+
+    if (0 != diff_make_patch(str_base_rootfs, str_new_rootfs,
+                             aastr_patch_path[2], &apu8_patches[2],
+                             &au32_patch_size[2]))
+    {
+        free(apu8_patches[0]);
+        free(apu8_patches[1]);
+        return -1;
+    }
+    if (0 != ota_md5_file(str_new_rootfs, au8_md5))
+    {
+        free(apu8_patches[0]);
+        free(apu8_patches[1]);
+        free(apu8_patches[2]);
+        return -1;
+    }
+    ota_md5_to_hex(au8_md5, aastr_md5_hex[2]);
+    ast_items[s32_count].str_name = "rootfs_diff";
+    ast_items[s32_count].pu8_data = apu8_patches[2];
+    ast_items[s32_count].u32_size = au32_patch_size[2];
+    ast_items[s32_count].str_md5_hex = aastr_md5_hex[2];
+    s32_count++;
+
+    s32_ret = ota_test_pkg_write(str_out, "9.9.9", "RV1126B",
+                                 ast_items, (uint32_t)s32_count);
+
+    free(apu8_patches[0]);
+    free(apu8_patches[1]);
+    free(apu8_patches[2]);
+    (void)unlink(aastr_patch_path[0]);
+    (void)unlink(aastr_patch_path[1]);
+    (void)unlink(aastr_patch_path[2]);
+    return s32_ret;
+}
+
 static int32_t make_diff_pkg_ub(const char *str_base_uboot,
                                 const char *str_base_boot,
                                 const char *str_base_rootfs,
@@ -254,197 +415,9 @@ static int32_t make_diff_pkg_ub(const char *str_base_uboot,
                                 const char *str_new_rootfs,
                                 const char *str_out)
 {
-    char     ac_cmd[1024];
-    char     ac_pu[512];
-    uint8_t  au8_hdr[208];
-    struct
-    {
-        uint8_t  au8_name[16];
-        uint32_t u32_off;
-        uint32_t u32_sz;
-        uint8_t  au8_md5[16];
-    }        ast_old[2];
-    uint8_t *pu8_pu = NULL;
-    uint32_t u32_pu = 0u;
-    FILE    *pst_pkg;
-    FILE    *pst_new;
-    FILE    *pst_pu;
-    long     s64_pkg_size;
-    uint32_t u32_off;
-    int32_t  s32_n;
-    int32_t  s32_ret = -1;
-    uint8_t *pu8_body = NULL;
-
-    (void)snprintf(ac_pu, sizeof(ac_pu), "%s.pu", str_out);
-
-    /* ---- ① 生成 uboot 补丁 ---- */
-    s32_n = snprintf(ac_cmd, sizeof(ac_cmd), "bsdiff %s %s %s 2>/dev/null",
-                     str_base_uboot, str_new_uboot, ac_pu);
-    if ((s32_n < 0) || ((size_t)s32_n >= sizeof(ac_cmd)) ||
-        (0 != system(ac_cmd)))
-    {
-        return -1;
-    }
-
-    /* ---- ② 读 uboot 补丁 ---- */
-    {
-        struct stat st;
-
-        if ((0 != stat(ac_pu, &st)) || (0 == st.st_size))
-        {
-            goto out;
-        }
-        u32_pu = (uint32_t)st.st_size;
-        pu8_pu = (uint8_t *)malloc(u32_pu);
-        if (NULL == pu8_pu)
-        {
-            goto out;
-        }
-        pst_pu = fopen(ac_pu, "rb");
-        if ((NULL == pst_pu) ||
-            (u32_pu != fread(pu8_pu, 1u, u32_pu, pst_pu)))
-        {
-            if (NULL != pst_pu) { (void)fclose(pst_pu); }
-            goto out;
-        }
-        (void)fclose(pst_pu);
-    }
-
-    /* ---- ③ 先把【两条目】版的包造出来，再改写头部 ---- */
-    if (0 != make_diff_pkg(str_base_boot, str_base_rootfs,
-                           str_new_boot, str_new_rootfs, str_out))
-    {
-        goto out;
-    }
-
-    /* ---- ④ 重排：把 uboot 补丁插到最前，改写头部与偏移 ---- */
-    {
-        uint8_t au8_md5[16];
-
-        pst_pkg = fopen(str_out, "rb");
-        if (NULL == pst_pkg)
-        {
-            goto out;
-        }
-        (void)fseek(pst_pkg, 0, SEEK_END);
-        s64_pkg_size = ftell(pst_pkg);
-        (void)fseek(pst_pkg, 0, SEEK_SET);
-        if (s64_pkg_size <= 208)
-        {
-            (void)fclose(pst_pkg);
-            goto out;
-        }
-
-        pu8_body = (uint8_t *)malloc((size_t)s64_pkg_size);
-        if (NULL == pu8_body)
-        {
-            (void)fclose(pst_pkg);
-            goto out;
-        }
-        if ((size_t)s64_pkg_size != fread(pu8_body, 1u, (size_t)s64_pkg_size,
-                                          pst_pkg))
-        {
-            (void)fclose(pst_pkg);
-            goto out;
-        }
-        (void)fclose(pst_pkg);
-
-        /* 新头部：3 条目 */
-        (void)memcpy(au8_hdr, pu8_body, 208u);
-
-        /* ★★ 必须先把原两个条目【读出来】，再改写头部。
-         *   原因：原两条目包布局 item0@48 / item1@88，
-         *   而新布局要把 uboot 写到 48、原 item0 挪到 88。
-         *   若先写 uboot 到 48 再读原 item0，读到的就是 uboot 自身
-         *   —— dump 头部才发现三个条目全叫 uboot_diff。
-         *   中间变量 ast_old 把原值保住就能避开这个自覆盖。*/
-        {
-            uint32_t u32_i;
-
-            for (u32_i = 0u; u32_i < 2u; u32_i++)
-            {
-                uint32_t u32_src = 48u + u32_i * 40u;
-
-                (void)memcpy(ast_old[u32_i].au8_name, &au8_hdr[u32_src], 16u);
-                (void)memcpy(&ast_old[u32_i].u32_off,
-                             &au8_hdr[u32_src + 16], 4u);
-                (void)memcpy(&ast_old[u32_i].u32_sz,
-                             &au8_hdr[u32_src + 20], 4u);
-                (void)memcpy(ast_old[u32_i].au8_md5,
-                             &au8_hdr[u32_src + 24], 16u);
-            }
-        }
-
-        u32_off = 208u + u32_pu + (uint32_t)(s64_pkg_size - 208);
-        (void)memcpy(&au8_hdr[40], &u32_off, 4u);
-        {
-            uint32_t u32_cnt = 3u;
-
-            (void)memcpy(&au8_hdr[44], &u32_cnt, 4u);
-        }
-
-        /* item0 = uboot_diff */
-        {
-            uint32_t u32_item_off = 208u;
-
-            (void)memset(&au8_hdr[48], 0, 40u);
-            (void)memcpy(&au8_hdr[48], "uboot_diff", 10u);
-            (void)memcpy(&au8_hdr[48 + 16], &u32_item_off, 4u);
-            (void)memcpy(&au8_hdr[48 + 20], &u32_pu, 4u);
-            if (0 != ota_md5_file(str_new_uboot, au8_md5))
-            {
-                goto out;
-            }
-            (void)memcpy(&au8_hdr[48 + 24], au8_md5, 16u);
-        }
-
-        /* item1/item2 = 原 boot_diff / rootfs_diff，偏移整体后移 u32_pu
-         *
-         * ★★ 必须先**全部读出**再**全部写入**：
-         *   原两条目包布局是 item0@48 / item1@88。
-         *   我第一版"边读边写" —— 写 item1 到 88 之后，
-         *   读 item2 时源地址也是 88，于是读到刚写进去的 uboot 数据，
-         *   结果三个条目全叫 uboot_diff（dump 头部才发现）。
-         *   中间变量先把两个条目都存下来就能避开。*/
-        {
-            uint32_t u32_i;
-
-            /* ---- 再全部写入（目标：88 / 128）---- */
-            for (u32_i = 0u; u32_i < 2u; u32_i++)
-            {
-                uint32_t u32_dst = 88u + u32_i * 40u;
-                uint32_t u32_new_off = ast_old[u32_i].u32_off + u32_pu;
-
-                (void)memset(&au8_hdr[u32_dst], 0, 40u);
-                (void)memcpy(&au8_hdr[u32_dst], ast_old[u32_i].au8_name, 16u);
-                (void)memcpy(&au8_hdr[u32_dst + 16], &u32_new_off, 4u);
-                (void)memcpy(&au8_hdr[u32_dst + 20],
-                             &ast_old[u32_i].u32_sz, 4u);
-                (void)memcpy(&au8_hdr[u32_dst + 24],
-                             ast_old[u32_i].au8_md5, 16u);
-            }
-        }
-
-        /* 写出：新头部 + uboot 补丁 + 原 body（从 208 开始）*/
-        pst_new = fopen(str_out, "wb");
-        if (NULL == pst_new)
-        {
-            goto out;
-        }
-        (void)fwrite(au8_hdr, 1u, 208u, pst_new);
-        (void)fwrite(pu8_pu, 1u, u32_pu, pst_new);
-        (void)fwrite(pu8_body + 208u, 1u, (size_t)s64_pkg_size - 208u,
-                     pst_new);
-        (void)fclose(pst_new);
-    }
-
-    s32_ret = 0;
-
-out:
-    free(pu8_pu);
-    free(pu8_body);
-    (void)unlink(ac_pu);
-    return s32_ret;
+    return make_diff_pkg_common(str_base_uboot, str_base_boot,
+                                str_base_rootfs, str_new_uboot, str_new_boot,
+                                str_new_rootfs, str_out, 1);
 }
 
 static int32_t make_diff_pkg(const char *str_base_boot,
@@ -453,152 +426,9 @@ static int32_t make_diff_pkg(const char *str_base_boot,
                              const char *str_new_rootfs,
                              const char *str_out)
 {
-    char     ac_cmd[1024];
-    char     ac_pb[512];
-    char     ac_pr[512];
-    uint8_t  au8_hdr[208];
-    uint8_t *pu8_pb = NULL;
-    uint8_t *pu8_pr = NULL;
-    uint32_t u32_pb = 0u;
-    uint32_t u32_pr = 0u;
-    uint8_t  au8_md5[16];
-    FILE    *pst_file;
-    uint32_t u32_off;
-    int32_t  s32_n;
-    int32_t  s32_ret = -1;
-
-    (void)snprintf(ac_pb, sizeof(ac_pb), "%s.pb", str_out);
-    (void)snprintf(ac_pr, sizeof(ac_pr), "%s.pr", str_out);
-
-    /* ---- ① 生成两个补丁 ---- */
-    s32_n = snprintf(ac_cmd, sizeof(ac_cmd), "bsdiff %s %s %s 2>/dev/null",
-                     str_base_boot, str_new_boot, ac_pb);
-    if ((s32_n < 0) || ((size_t)s32_n >= sizeof(ac_cmd)) ||
-        (0 != system(ac_cmd)))
-    {
-        return -1;
-    }
-
-    s32_n = snprintf(ac_cmd, sizeof(ac_cmd), "bsdiff %s %s %s 2>/dev/null",
-                     str_base_rootfs, str_new_rootfs, ac_pr);
-    if ((s32_n < 0) || ((size_t)s32_n >= sizeof(ac_cmd)) ||
-        (0 != system(ac_cmd)))
-    {
-        (void)unlink(ac_pb);
-        return -1;
-    }
-
-    /* ---- ② 读补丁 ---- */
-    {
-        struct stat st;
-
-        if ((0 != stat(ac_pb, &st)) || (0 == st.st_size))
-        {
-            goto out;
-        }
-        u32_pb = (uint32_t)st.st_size;
-        pu8_pb = (uint8_t *)malloc(u32_pb);
-        if (NULL == pu8_pb)
-        {
-            goto out;
-        }
-        pst_file = fopen(ac_pb, "rb");
-        if ((NULL == pst_file) ||
-            (u32_pb != fread(pu8_pb, 1u, u32_pb, pst_file)))
-        {
-            if (NULL != pst_file) { (void)fclose(pst_file); }
-            goto out;
-        }
-        (void)fclose(pst_file);
-
-        if ((0 != stat(ac_pr, &st)) || (0 == st.st_size))
-        {
-            goto out;
-        }
-        u32_pr = (uint32_t)st.st_size;
-        pu8_pr = (uint8_t *)malloc(u32_pr);
-        if (NULL == pu8_pr)
-        {
-            goto out;
-        }
-        pst_file = fopen(ac_pr, "rb");
-        if ((NULL == pst_file) ||
-            (u32_pr != fread(pu8_pr, 1u, u32_pr, pst_file)))
-        {
-            if (NULL != pst_file) { (void)fclose(pst_file); }
-            goto out;
-        }
-        (void)fclose(pst_file);
-    }
-
-    /* ---- ③ 组包头 ---- */
-    (void)memset(au8_hdr, 0, sizeof(au8_hdr));
-    (void)memcpy(&au8_hdr[0], "RKOTA01\0", 8u);
-    (void)memcpy(&au8_hdr[8], "9.9.9", 5u);
-    (void)memcpy(&au8_hdr[24], "RV1126B", 7u);
-
-    u32_off = 208u + u32_pb + u32_pr;
-    (void)memcpy(&au8_hdr[40], &u32_off, 4u);
-    {
-        uint32_t u32_cnt = 2u;
-
-        (void)memcpy(&au8_hdr[44], &u32_cnt, 4u);
-    }
-
-    /* item0 = boot_diff，md5 = 还原后新 boot 的 MD5 */
-    {
-        uint8_t  au8_new[16];
-        uint32_t u32_item_off = 208u;
-
-        (void)memcpy(&au8_hdr[48], "boot_diff", 10u);
-        (void)memcpy(&au8_hdr[48 + 16], &u32_item_off, 4u);
-        (void)memcpy(&au8_hdr[48 + 20], &u32_pb, 4u);
-
-        /* ★ 这里算的是【新镜像】的 MD5 —— 与全量包语义不同！ */
-        if (0 != ota_md5_file(str_new_boot, au8_new))
-        {
-            goto out;
-        }
-        (void)memcpy(&au8_hdr[48 + 24], au8_new, 16u);
-    }
-
-    /* item1 = rootfs_diff */
-    {
-        uint8_t  au8_new[16];
-        uint32_t u32_item_off = 208u + u32_pb;
-
-        (void)memcpy(&au8_hdr[88], "rootfs_diff", 12u);
-        (void)memcpy(&au8_hdr[88 + 16], &u32_item_off, 4u);
-        (void)memcpy(&au8_hdr[88 + 20], &u32_pr, 4u);
-
-        if (0 != ota_md5_file(str_new_rootfs, au8_new))
-        {
-            goto out;
-        }
-        (void)memcpy(&au8_hdr[88 + 24], au8_new, 16u);
-    }
-
-    (void)memcpy(au8_md5, &au8_hdr[0], 16u);    /* 未用，避免告警 */
-
-    /* ---- ④ 写出（无签名版：本测试只验证编排，签名由 test_ota_verify 覆盖）---- */
-    pst_file = fopen(str_out, "wb");
-    if (NULL == pst_file)
-    {
-        goto out;
-    }
-    (void)fwrite(au8_hdr, 1u, 208u, pst_file);
-    (void)fwrite(pu8_pb, 1u, u32_pb, pst_file);
-    (void)fwrite(pu8_pr, 1u, u32_pr, pst_file);
-    (void)fclose(pst_file);
-
-    s32_ret = 0;
-
-out:
-    free(pu8_pb);
-    free(pu8_pr);
-    (void)unlink(ac_pb);
-    (void)unlink(ac_pr);
-    return s32_ret;
+    return make_diff_pkg_common(NULL, str_base_boot, str_base_rootfs,
+                                NULL, str_new_boot, str_new_rootfs,
+                                str_out, 0);
 }
 
 static int32_t have_bsdiff(void)

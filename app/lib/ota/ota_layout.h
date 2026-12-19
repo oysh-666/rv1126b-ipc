@@ -60,6 +60,16 @@
 #define OTA_CONF_PATH           OTA_DIR "/ota.conf"
 #endif
 
+/** 设备解密私钥（开发阶段文件方案；正式产品应放 OTP/TEE）
+ *
+ *  ★ 只能是 root 可读的 600 文件。该私钥只用于解包 OTA 的 DEK，
+ *    与 OTA 发布签名私钥无关；丢失后无法解密发往本设备的 OTA 包。
+ *    单测用 -DOTA_DEVICE_KEY_PATH=... 重定向到临时文件。
+ */
+#ifndef OTA_DEVICE_KEY_PATH
+#define OTA_DEVICE_KEY_PATH     OTA_DIR "/device_private.pem"
+#endif
+
 /*==================================================================
  * 全量升级（ota_agent）
  *==================================================================*/

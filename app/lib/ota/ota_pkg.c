@@ -21,11 +21,252 @@
 #include <linux/fs.h>       /* BLKGETSIZE64 */
 
 #include "lib/log/cam_log.h"
+#include "lib/ota/ota_crypto.h"
+#include "lib/ota/ota_layout.h"
 #include "lib/ota/ota_md5.h"
 
+/* 每个 GCM 块的 AAD 尾部：item 下标、块号、明文块长（各 4 字节小端） */
+#define OTA_PKG_ENC_AAD_TAIL_SIZE   12u
+
 /*==================================================================
- * 包头校验 / 解析
+ * 加密扩展 / 包头校验 / 解析
  *==================================================================*/
+
+_Static_assert(sizeof(ota_pkg_enc_ext_t) == OTA_PKG_ENC_EXT_SIZE,
+               "OTA encryption extension size mismatch");
+
+/**
+ * @brief   计算一个条目的密文长度
+ * @param   u32_plain_size      明文长度
+ * @param   u32_chunk_size      分块大小
+ * @param   pu32_cipher_size    出参：密文长度（含每块 GCM tag）
+ * @return  0 成功；-1 参数错误或长度溢出
+ */
+static int32_t pkg_enc_calc_cipher_size(uint32_t u32_plain_size,
+                                        uint32_t u32_chunk_size,
+                                        uint32_t *pu32_cipher_size)
+{
+    uint64_t u64_chunk_cnt;
+    uint64_t u64_cipher_size;
+
+    if ((NULL == pu32_cipher_size) || (0u == u32_chunk_size) ||
+        (0u == u32_plain_size))
+    {
+        CAM_LOG("ota_pkg: invalid cipher-size args (plain=%u chunk=%u)",
+                u32_plain_size, u32_chunk_size);
+        return -1;
+    }
+
+    u64_chunk_cnt = ((uint64_t)u32_plain_size +
+                     (uint64_t)u32_chunk_size - 1u) / (uint64_t)u32_chunk_size;
+    u64_cipher_size = (uint64_t)u32_plain_size +
+                      u64_chunk_cnt * (uint64_t)OTA_CRYPTO_GCM_TAG_LEN;
+
+    if ((uint64_t)UINT32_MAX < u64_cipher_size)
+    {
+        CAM_LOG("ota_pkg: cipher-size overflow (plain=%u chunk=%u)",
+                u32_plain_size, u32_chunk_size);
+        return -1;
+    }
+
+    *pu32_cipher_size = (uint32_t)u64_cipher_size;
+
+    return 0;
+}
+
+/**
+ * @brief   读取包头后的加密扩展
+ * @param   str_pkg_path  包路径（不可为 NULL）
+ * @param   pst_ext       出参（不可为 NULL）
+ * @return  0 成功；-1 打开/定位/读取失败
+ */
+static int32_t pkg_enc_read_ext(const char *str_pkg_path,
+                                ota_pkg_enc_ext_t *pst_ext)
+{
+    FILE   *pst_file;
+    size_t  st_read;
+
+    if ((NULL == str_pkg_path) || (NULL == pst_ext))
+    {
+        CAM_LOG("ota_pkg: invalid ext-read params (path=%p ext=%p)",
+                (const void *)str_pkg_path, (const void *)pst_ext);
+        return -1;
+    }
+
+    pst_file = fopen(str_pkg_path, "rb");
+    if (NULL == pst_file)
+    {
+        CAM_LOG("ota_pkg: open %s failed: %s", str_pkg_path, strerror(errno));
+        return -1;
+    }
+
+    if (0 != fseeko(pst_file, (off_t)OTA_PKG_HDR_SIZE, SEEK_SET))
+    {
+        CAM_LOG("ota_pkg: seek to encryption extension failed: %s",
+                strerror(errno));
+        (void)fclose(pst_file);
+        return -1;
+    }
+
+    st_read = fread(pst_ext, 1u, OTA_PKG_ENC_EXT_SIZE, pst_file);
+    (void)fclose(pst_file);
+
+    if (OTA_PKG_ENC_EXT_SIZE != st_read)
+    {
+        CAM_LOG("ota_pkg: read encryption extension failed (got %zu/%u)",
+                st_read, OTA_PKG_ENC_EXT_SIZE);
+        return -1;
+    }
+
+    return 0;
+}
+
+/**
+ * @brief   校验包头和加密扩展的一致性
+ * @param   pst_hdr  包头（由 ota_pkg_parse 校验过基础字段）
+ * @param   pst_ext  加密扩展
+ * @return  0 合法；-1 非法
+ */
+static int32_t pkg_enc_validate(const ota_pkg_header_t *pst_hdr,
+                                const ota_pkg_enc_ext_t *pst_ext)
+{
+    uint32_t u32_i;
+
+    if ((NULL == pst_hdr) || (NULL == pst_ext))
+    {
+        CAM_LOG("ota_pkg: invalid validate params");
+        return -1;
+    }
+
+    if (0 != memcmp(pst_hdr->ac_magic, OTA_PKG_MAGIC, 8u))
+    {
+        CAM_LOG("ota_pkg: validate magic mismatch");
+        return -1;
+    }
+
+    if ((0u == pst_hdr->u32_item_count) ||
+        (OTA_PKG_MAX_ITEMS < pst_hdr->u32_item_count))
+    {
+        CAM_LOG("ota_pkg: invalid item_count=%u in encrypted package",
+                pst_hdr->u32_item_count);
+        return -1;
+    }
+
+    if (OTA_PKG_ENC_ALG_AES256_GCM_RSA_OAEP != pst_ext->u32_alg)
+    {
+        CAM_LOG("ota_pkg: unsupported encryption alg=%u", pst_ext->u32_alg);
+        return -1;
+    }
+
+    if (OTA_PKG_ENC_CHUNK_SIZE != pst_ext->u32_chunk_size)
+    {
+        CAM_LOG("ota_pkg: unsupported chunk size=%u (expect %u)",
+                pst_ext->u32_chunk_size, OTA_PKG_ENC_CHUNK_SIZE);
+        return -1;
+    }
+
+    if ((0u == pst_ext->u32_wrapped_key_len) ||
+        (OTA_CRYPTO_WRAPPED_KEY_MAX < pst_ext->u32_wrapped_key_len))
+    {
+        CAM_LOG("ota_pkg: invalid wrapped key len=%u",
+                pst_ext->u32_wrapped_key_len);
+        return -1;
+    }
+
+    if (pst_hdr->u32_pkg_size < (OTA_PKG_HDR_SIZE + OTA_PKG_ENC_EXT_SIZE))
+    {
+        CAM_LOG("ota_pkg: pkg_size=%u is smaller than header+extension",
+                pst_hdr->u32_pkg_size);
+        return -1;
+    }
+
+    for (u32_i = 0u; u32_i < pst_hdr->u32_item_count; u32_i++)
+    {
+        const ota_pkg_item_t *pst_item = &pst_hdr->ast_items[u32_i];
+        uint32_t              u32_cipher_size;
+
+        if (pst_item->u32_offset <
+            (OTA_PKG_HDR_SIZE + OTA_PKG_ENC_EXT_SIZE))
+        {
+            CAM_LOG("ota_pkg: item[%u] offset=%u overlaps header/extension",
+                    u32_i, pst_item->u32_offset);
+            return -1;
+        }
+
+        if (0 != pkg_enc_calc_cipher_size(pst_item->u32_size,
+                                          pst_ext->u32_chunk_size,
+                                          &u32_cipher_size))
+        {
+            return -1;
+        }
+
+        if (((uint64_t)pst_item->u32_offset + (uint64_t)u32_cipher_size) >
+            (uint64_t)pst_hdr->u32_pkg_size)
+        {
+            CAM_LOG("ota_pkg: item[%u] cipher range exceeds pkg_size"
+                    " (offset=%u cipher=%u pkg_size=%u)",
+                    u32_i, pst_item->u32_offset, u32_cipher_size,
+                    pst_hdr->u32_pkg_size);
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+/**
+ * @brief   写一个 32 位小端值
+ */
+static void pkg_enc_write_le32(uint8_t *pu8_out, uint32_t u32_value)
+{
+    pu8_out[0] = (uint8_t)(u32_value & 0xFFu);
+    pu8_out[1] = (uint8_t)((u32_value >> 8) & 0xFFu);
+    pu8_out[2] = (uint8_t)((u32_value >> 16) & 0xFFu);
+    pu8_out[3] = (uint8_t)((u32_value >> 24) & 0xFFu);
+}
+
+/**
+ * @brief   组一个块用的 AAD
+ * @param   pst_ext        加密扩展
+ * @param   u32_item_idx   条目下标
+ * @param   u32_chunk_idx  块下标
+ * @param   u32_plain_len  本块明文长度
+ * @param   pu8_aad        出参，长度 OTA_PKG_ENC_EXT_SIZE + 12
+ */
+static void pkg_enc_build_aad(const ota_pkg_enc_ext_t *pst_ext,
+                              uint32_t u32_item_idx,
+                              uint32_t u32_chunk_idx,
+                              uint32_t u32_plain_len,
+                              uint8_t *pu8_aad)
+{
+    uint32_t u32_pos = OTA_PKG_ENC_EXT_SIZE;
+
+    (void)memcpy(pu8_aad, pst_ext, OTA_PKG_ENC_EXT_SIZE);
+    pkg_enc_write_le32(&pu8_aad[u32_pos], u32_item_idx);
+    u32_pos += 4u;
+    pkg_enc_write_le32(&pu8_aad[u32_pos], u32_chunk_idx);
+    u32_pos += 4u;
+    pkg_enc_write_le32(&pu8_aad[u32_pos], u32_plain_len);
+}
+
+/**
+ * @brief   组一个块用的 GCM nonce
+ * @param   au8_salt       8 字节包盐
+ * @param   u32_item_idx   条目下标（0..3）
+ * @param   u32_chunk_idx  块下标（24 位）
+ * @param   au8_nonce      出参：12 字节 nonce
+ */
+static void pkg_enc_build_nonce(const uint8_t au8_salt[OTA_PKG_ENC_SALT_LEN],
+                                uint32_t u32_item_idx,
+                                uint32_t u32_chunk_idx,
+                                uint8_t au8_nonce[OTA_CRYPTO_GCM_NONCE_LEN])
+{
+    (void)memcpy(au8_nonce, au8_salt, OTA_PKG_ENC_SALT_LEN);
+    au8_nonce[8]  = (uint8_t)u32_item_idx;
+    au8_nonce[9]  = (uint8_t)((u32_chunk_idx >> 16u) & 0xFFu);
+    au8_nonce[10] = (uint8_t)((u32_chunk_idx >> 8u) & 0xFFu);
+    au8_nonce[11] = (uint8_t)(u32_chunk_idx & 0xFFu);
+}
 
 int32_t ota_pkg_check_header(const ota_pkg_header_t *pst_hdr)
 {
@@ -46,16 +287,14 @@ int32_t ota_pkg_check_header(const ota_pkg_header_t *pst_hdr)
     {
         /* ★ 上界检查防的是"损坏的头里 item_count 是个巨大值"——
          *   后面按它去遍历 ast_items[] 会越界读。*/
-        CAM_LOG("ota_pkg: invalid item_count = %u (must be"
-                "1..%u)",
+        CAM_LOG("ota_pkg: invalid item_count = %u (must be 1..%u)",
                 pst_hdr->u32_item_count, OTA_PKG_MAX_ITEMS);
         return -1;
     }
 
     if (pst_hdr->u32_pkg_size < OTA_PKG_HDR_SIZE)
     {
-        CAM_LOG("ota_pkg: invalid pkg_size = %u (must be >="
-                "%u)",
+        CAM_LOG("ota_pkg: invalid pkg_size = %u (must be >= %u)",
                 pst_hdr->u32_pkg_size, OTA_PKG_HDR_SIZE);
         return -1;
     }
@@ -93,7 +332,7 @@ int32_t ota_pkg_check_header(const ota_pkg_header_t *pst_hdr)
 
             if (pst_item->u32_offset >= pst_hdr->u32_pkg_size)
             {
-                CAM_LOG("ota_pkg: item[%u] offset=%u exceeds package size"
+                CAM_LOG("ota_pkg: item[%u] offset=%u exceeds package size "
                         "%u",
                         u32_i, pst_item->u32_offset, pst_hdr->u32_pkg_size);
                 return -1;
@@ -103,7 +342,7 @@ int32_t ota_pkg_check_header(const ota_pkg_header_t *pst_hdr)
             if (pst_item->u32_size >
                 (pst_hdr->u32_pkg_size - pst_item->u32_offset))
             {
-                CAM_LOG("ota_pkg: item[%u] size=%u out of range (offset=%u"
+                CAM_LOG("ota_pkg: item[%u] size=%u out of range (offset=%u "
                         "pkg_size=%u)",
                         u32_i, pst_item->u32_size, pst_item->u32_offset,
                         pst_hdr->u32_pkg_size);
@@ -161,6 +400,7 @@ int32_t ota_pkg_parse(const char *str_pkg_path, ota_pkg_header_t *pst_hdr)
 {
     FILE   *pst_file;
     size_t  st_read;
+    ota_pkg_enc_ext_t st_ext;
 
     if ((NULL == str_pkg_path) || (NULL == pst_hdr))
     {
@@ -189,6 +429,16 @@ int32_t ota_pkg_parse(const char *str_pkg_path, ota_pkg_header_t *pst_hdr)
         return -1;
     }
 
+    if (0 != pkg_enc_read_ext(str_pkg_path, &st_ext))
+    {
+        return -1;
+    }
+
+    if (0 != pkg_enc_validate(pst_hdr, &st_ext))
+    {
+        return -1;
+    }
+
     /* ★ 名字字段不保证以 '\0' 结尾（打包端按 16 字节定长写入），
      *   日志里直接 %s 打印会越界读到后面的 offset/size 字节。
      *   这里拷到本地缓冲并强制终止，只用于打印。*/
@@ -201,8 +451,10 @@ int32_t ota_pkg_parse(const char *str_pkg_path, ota_pkg_header_t *pst_hdr)
         (void)memcpy(ac_hw, pst_hdr->ac_hw_type, 16u);
         ac_hw[16] = '\0';
 
-        CAM_LOG("ota_pkg: ver=%s hw=%s pkg_size=%u items=%u",
-                ac_ver, ac_hw, pst_hdr->u32_pkg_size, pst_hdr->u32_item_count);
+        CAM_LOG("ota_pkg: encrypted ver=%s hw=%s pkg_size=%u items=%u"
+                " chunk=%u",
+                ac_ver, ac_hw, pst_hdr->u32_pkg_size,
+                pst_hdr->u32_item_count, st_ext.u32_chunk_size);
     }
 
     return 0;
@@ -212,60 +464,211 @@ int32_t ota_pkg_parse(const char *str_pkg_path, ota_pkg_header_t *pst_hdr)
  * 提取子镜像
  *==================================================================*/
 
-int32_t ota_pkg_extract_index(const char *str_pkg_path,
-                              const ota_pkg_header_t *pst_hdr,
-                              uint32_t u32_index,
-                              uint8_t **ppu8_data, uint32_t *pu32_size)
+/**
+ * @brief   解密并校验一个条目内的全部分块
+ * @param   pst_file        已定位到条目密文起点的文件
+ * @param   au8_dek         32 字节 DEK
+ * @param   pst_ext         已校验的加密扩展
+ * @param   u32_item_idx    条目下标
+ * @param   u32_plain_size  该条目明文长度
+ * @param   pu8_plain       出参：长度为 u32_plain_size 的明文缓冲
+ * @return  0 成功；-1 读取/解密/认证失败
+ */
+static int32_t pkg_enc_decrypt_chunks(FILE *pst_file,
+                                      const uint8_t au8_dek[OTA_CRYPTO_DEK_LEN],
+                                      const ota_pkg_enc_ext_t *pst_ext,
+                                      uint32_t u32_item_idx,
+                                      uint32_t u32_plain_size,
+                                      uint8_t *pu8_plain)
 {
-    FILE     *pst_file;
-    uint8_t  *pu8_buf;
-    size_t    st_read;
-    uint32_t  u32_size;
+    uint8_t  *pu8_chunk = NULL;
+    uint8_t   au8_aad[OTA_PKG_ENC_EXT_SIZE + OTA_PKG_ENC_AAD_TAIL_SIZE];
+    uint8_t   au8_nonce[OTA_CRYPTO_GCM_NONCE_LEN];
+    uint32_t  u32_done = 0u;
+    uint32_t  u32_chunk_idx = 0u;
+    int32_t   s32_ret = -1;
 
-    if ((NULL == str_pkg_path) || (NULL == pst_hdr) ||
-        (NULL == ppu8_data) || (NULL == pu32_size))
+    if ((NULL == pst_file) || (NULL == au8_dek) || (NULL == pst_ext) ||
+        (NULL == pu8_plain) || (0u == u32_plain_size))
     {
+        CAM_LOG("ota_pkg: invalid chunk-decrypt params (item=%u)",
+                u32_item_idx);
         return -1;
     }
 
-    if (u32_index >= pst_hdr->u32_item_count)
+    pu8_chunk = (uint8_t *)malloc((size_t)OTA_PKG_ENC_CHUNK_SIZE +
+                                 (size_t)OTA_CRYPTO_GCM_TAG_LEN);
+    if (NULL == pu8_chunk)
     {
+        CAM_LOG("ota_pkg: cannot allocate a %u-byte chunk buffer",
+                OTA_PKG_ENC_CHUNK_SIZE + OTA_CRYPTO_GCM_TAG_LEN);
         return -1;
     }
 
-    u32_size = pst_hdr->ast_items[u32_index].u32_size;
+    while (u32_done < u32_plain_size)
+    {
+        uint32_t u32_plain_len;
+        size_t   st_want;
+        size_t   st_got;
+
+        u32_plain_len = u32_plain_size - u32_done;
+        if (OTA_PKG_ENC_CHUNK_SIZE < u32_plain_len)
+        {
+            u32_plain_len = OTA_PKG_ENC_CHUNK_SIZE;
+        }
+        st_want = (size_t)u32_plain_len + (size_t)OTA_CRYPTO_GCM_TAG_LEN;
+
+        st_got = fread(pu8_chunk, 1u, st_want, pst_file);
+        if (st_want != st_got)
+        {
+            CAM_LOG("ota_pkg: item[%u] chunk[%u] short read %zu/%zu",
+                    u32_item_idx, u32_chunk_idx, st_got, st_want);
+            goto cleanup;
+        }
+
+        pkg_enc_build_aad(pst_ext, u32_item_idx, u32_chunk_idx,
+                          u32_plain_len, au8_aad);
+        pkg_enc_build_nonce(pst_ext->au8_salt, u32_item_idx, u32_chunk_idx,
+                            au8_nonce);
+
+        if (0 != ota_crypto_gcm_decrypt(au8_dek, au8_nonce, au8_aad,
+                                        OTA_PKG_ENC_EXT_SIZE +
+                                        OTA_PKG_ENC_AAD_TAIL_SIZE,
+                                        pu8_chunk, u32_plain_len,
+                                        &pu8_chunk[u32_plain_len],
+                                        &pu8_plain[u32_done]))
+        {
+            CAM_LOG("ota_pkg: item[%u] chunk[%u] GCM decrypt failed",
+                    u32_item_idx, u32_chunk_idx);
+            goto cleanup;
+        }
+
+        u32_done += u32_plain_len;
+        u32_chunk_idx++;
+    }
+
+    s32_ret = 0;
+
+cleanup:
+    free(pu8_chunk);
+    return s32_ret;
+}
+
+/**
+ * @brief   解密一个条目（读取包头后的扩展、解包 DEK、逐块解密）
+ * @param   str_pkg_path   包路径
+ * @param   pst_hdr        已解析包头
+ * @param   pst_ext        已校验加密扩展
+ * @param   u32_item_idx   条目下标
+ * @param   pu8_plain      出参：明文缓冲（长度由包头给出）
+ * @return  0 成功；-1 失败
+ */
+static int32_t pkg_enc_decrypt_item(const char *str_pkg_path,
+                                    const ota_pkg_header_t *pst_hdr,
+                                    const ota_pkg_enc_ext_t *pst_ext,
+                                    uint32_t u32_item_idx,
+                                    uint8_t *pu8_plain)
+{
+    FILE    *pst_file = NULL;
+    uint8_t  au8_dek[OTA_CRYPTO_DEK_LEN] = { 0u };
+    int32_t  s32_ret = -1;
+    const ota_pkg_item_t *pst_item;
+
+    if ((NULL == str_pkg_path) || (NULL == pst_hdr) || (NULL == pst_ext) ||
+        (NULL == pu8_plain) || (u32_item_idx >= pst_hdr->u32_item_count))
+    {
+        CAM_LOG("ota_pkg: invalid item-decrypt params");
+        return -1;
+    }
+
+    pst_item = &pst_hdr->ast_items[u32_item_idx];
+
+    if (0 != ota_crypto_unwrap_dek(OTA_DEVICE_KEY_PATH,
+                                   pst_ext->au8_wrapped_key,
+                                   pst_ext->u32_wrapped_key_len, au8_dek))
+    {
+        CAM_LOG("ota_pkg: unwrap DEK for item[%u] failed (key=%s)",
+                u32_item_idx, OTA_DEVICE_KEY_PATH);
+        goto cleanup;
+    }
 
     pst_file = fopen(str_pkg_path, "rb");
     if (NULL == pst_file)
     {
         CAM_LOG("ota_pkg: open %s failed: %s", str_pkg_path, strerror(errno));
-        return -1;
+        goto cleanup;
     }
 
-    if (0 != fseeko(pst_file,
-                    (off_t)pst_hdr->ast_items[u32_index].u32_offset, SEEK_SET))
+    if (0 != fseeko(pst_file, (off_t)pst_item->u32_offset, SEEK_SET))
     {
-        CAM_LOG("ota_pkg: seek to offset %u failed",
-                pst_hdr->ast_items[u32_index].u32_offset);
+        CAM_LOG("ota_pkg: seek to item[%u] offset %u failed: %s",
+                u32_item_idx, pst_item->u32_offset, strerror(errno));
+        goto cleanup;
+    }
+
+    if (0 != pkg_enc_decrypt_chunks(pst_file, au8_dek, pst_ext,
+                                    u32_item_idx, pst_item->u32_size,
+                                    pu8_plain))
+    {
+        goto cleanup;
+    }
+
+    s32_ret = 0;
+
+cleanup:
+    if (NULL != pst_file)
+    {
         (void)fclose(pst_file);
+    }
+    ota_crypto_zeroize(au8_dek, sizeof(au8_dek));
+
+    return s32_ret;
+}
+
+int32_t ota_pkg_extract_index(const char *str_pkg_path,
+                              const ota_pkg_header_t *pst_hdr,
+                              uint32_t u32_index,
+                              uint8_t **ppu8_data, uint32_t *pu32_size)
+{
+    ota_pkg_enc_ext_t st_ext;
+    uint8_t          *pu8_buf;
+    uint32_t          u32_size;
+
+    if ((NULL == str_pkg_path) || (NULL == pst_hdr) ||
+        (NULL == ppu8_data) || (NULL == pu32_size))
+    {
+        CAM_LOG("ota_pkg: invalid extract params (path=%p hdr=%p)",
+                (const void *)str_pkg_path, (const void *)pst_hdr);
         return -1;
     }
 
+    if (u32_index >= pst_hdr->u32_item_count)
+    {
+        CAM_LOG("ota_pkg: item index %u out of range (%u)",
+                u32_index, pst_hdr->u32_item_count);
+        return -1;
+    }
+
+    if (0 != pkg_enc_read_ext(str_pkg_path, &st_ext))
+    {
+        return -1;
+    }
+    if (0 != pkg_enc_validate(pst_hdr, &st_ext))
+    {
+        return -1;
+    }
+
+    u32_size = pst_hdr->ast_items[u32_index].u32_size;
     pu8_buf = (uint8_t *)malloc(u32_size);
     if (NULL == pu8_buf)
     {
         CAM_LOG("ota_pkg: out of memory (need %u bytes)", u32_size);
-        (void)fclose(pst_file);
         return -1;
     }
 
-    st_read = fread(pu8_buf, 1u, u32_size, pst_file);
-    (void)fclose(pst_file);
-
-    if (u32_size != st_read)
+    if (0 != pkg_enc_decrypt_item(str_pkg_path, pst_hdr, &st_ext,
+                                  u32_index, pu8_buf))
     {
-        CAM_LOG("ota_pkg: reading item[%u] short read %zu/%u",
-                u32_index, st_read, u32_size);
         free(pu8_buf);
         return -1;
     }

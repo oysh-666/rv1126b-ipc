@@ -30,6 +30,18 @@ FILTER="${1:-}"
 OUT_DIR=/tmp/ut_build
 mkdir -p "$OUT_DIR"
 
+# OTA 加密单测需要固定的临时设备密钥（测试专用，绝不使用生产密钥）。
+OTA_TEST_DEV_DIR=/tmp/ut_ota_device
+OTA_TEST_DEV_PRIV="$OTA_TEST_DEV_DIR/ota_device_private.pem"
+OTA_TEST_DEV_PUB="$OTA_TEST_DEV_DIR/ota_device_public.pem"
+mkdir -p "$OTA_TEST_DEV_DIR"
+if [ ! -s "$OTA_TEST_DEV_PRIV" ] || [ ! -s "$OTA_TEST_DEV_PUB" ]; then
+    rm -f "$OTA_TEST_DEV_PRIV" "$OTA_TEST_DEV_PUB"
+    openssl genrsa -out "$OTA_TEST_DEV_PRIV" 3072 2>/dev/null
+    chmod 600 "$OTA_TEST_DEV_PRIV"
+    openssl rsa -in "$OTA_TEST_DEV_PRIV" -pubout -out "$OTA_TEST_DEV_PUB" 2>/dev/null
+fi
+
 CC_NATIVE=${CC_NATIVE:-gcc}
 CFLAGS="-std=gnu11 -Wall -Wextra -Wshadow -Werror -Wno-unused-parameter -g -O1"
 
@@ -247,10 +259,13 @@ run_one ota_md5_test \
 #     算整分区必然不匹配（旧项目踩过）
 run_one ota_pkg_test \
     tests/unit/ota/test_ota_pkg.c \
+    tests/unit/ota/ota_test_pkg.c \
     lib/ota/ota_pkg.c \
+    lib/ota/ota_crypto.c \
     lib/ota/ota_md5.c \
     lib/log/cam_log.c \
-    -I. -lpthread
+    -I. -lcrypto -lpthread \
+    "-DOTA_DEVICE_KEY_PATH=\"${OTA_TEST_DEV_PRIV}\""
 
 # ③ A/B 槽位状态（misc 的 Android bootloader control 块）
 #
@@ -295,11 +310,14 @@ run_one ota_slot_test \
 #      这是有意的：**没有密钥就不该能通过验签相关测试**。
 run_one ota_verify_test \
     tests/unit/ota/test_ota_verify.c \
+    tests/unit/ota/ota_test_pkg.c \
     lib/ota/ota_verify.c \
     lib/ota/ota_pkg.c \
+    lib/ota/ota_crypto.c \
     lib/ota/ota_md5.c \
     lib/log/cam_log.c \
-    -I. -lcrypto -lpthread
+    -I. -lcrypto -lpthread \
+    "-DOTA_DEVICE_KEY_PATH=\"${OTA_TEST_DEV_PRIV}\""
 
 # ⑤ 升级状态机持久化（断电续升）
 #
@@ -385,6 +403,7 @@ OTA_KEY_DIR=${APP_DIR}/lib/ota/keys
 #   但保留这条链接线没有坏处，且方便在同一目标里扩展差分手测）。
 run_one ota_agent_test \
     tests/unit/ota/test_ota_agent.c \
+    tests/unit/ota/ota_test_pkg.c \
     lib/ota/ota_agent.c \
     lib/ota/ota_diff.c \
     lib/ota/ota_server.c \
@@ -392,6 +411,7 @@ run_one ota_agent_test \
     lib/ota/ota_download.c \
     lib/ota/ota_verify.c \
     lib/ota/ota_pkg.c \
+    lib/ota/ota_crypto.c \
     lib/ota/ota_slot.c \
     lib/ota/ota_state.c \
     lib/ota/ota_file.c \
@@ -404,7 +424,8 @@ run_one ota_agent_test \
     '-DOTA_DIR="/tmp/ut_ota_agent"' \
     '-DOTA_PART_PREFIX="/tmp/ut_ota_agent/"' \
     '-DOTA_CUR_VER_PATH="/tmp/ut_ota_agent/fw_version"' \
-    "-DOTA_TEST_PRIV_KEY=\"${OTA_KEY_DIR}/ota_private.pem\""
+    "-DOTA_TEST_PRIV_KEY=\"${OTA_KEY_DIR}/ota_private.pem\"" \
+    "-DOTA_DEVICE_KEY_PATH=\"${OTA_TEST_DEV_PRIV}\""
 
 # ⑧ 差分升级编排（版本比较 / 回落全量 / 还原校验）
 #
@@ -429,12 +450,14 @@ run_one ota_agent_test \
 #    不覆盖会让测试往根目录写、或创建出意外的 /userdata 目录。
 run_one ota_diff_test \
     tests/unit/ota/test_ota_diff.c \
+    tests/unit/ota/ota_test_pkg.c \
     lib/ota/ota_diff.c \
     lib/ota/ota_server.c \
     lib/ota/ota_version.c \
     lib/ota/ota_download.c \
     lib/ota/ota_verify.c \
     lib/ota/ota_pkg.c \
+    lib/ota/ota_crypto.c \
     lib/ota/ota_slot.c \
     lib/ota/ota_state.c \
     lib/ota/ota_file.c \
@@ -448,7 +471,8 @@ run_one ota_diff_test \
     '-DOTA_CUR_VER_PATH="/tmp/ut_ota_diff/fw_version"' \
     '-DOTA_TMP_DIR="/tmp/ut_ota_diff"' \
     '-DOTA_BOOT_IMG_SIZE=524288' \
-    "-DOTA_TEST_PRIV_KEY=\"${OTA_KEY_DIR}/ota_private.pem\""
+    "-DOTA_TEST_PRIV_KEY=\"${OTA_KEY_DIR}/ota_private.pem\"" \
+    "-DOTA_DEVICE_KEY_PATH=\"${OTA_TEST_DEV_PRIV}\""
 
 # ==============================================================================
 # cam_mgr 基础：心跳 / IPC（AF_UNIX DGRAM + SCM_CREDENTIALS）

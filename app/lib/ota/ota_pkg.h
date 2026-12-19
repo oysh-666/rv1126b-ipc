@@ -6,28 +6,44 @@
  *
  * ===================== 包格式 =====================
  *
- * 与打包脚本 tools/build_ota_pkg.py 一一对应，**任何一侧改动必须同步**：
+ * 与打包脚本 tools/build_ota_pkg.py 一一对应，**任何一侧改动必须同步**。
+ * 当前只支持加密格式；旧明文包不再被接受：
  *
  * @code
  *   ┌──────────────────────────────────────────┐ 偏移 0
  *   │ 包头（固定 208 字节）                      │
- *   │   magic[8]      "RKOTA01\0"              │
+ *   │   magic[8]      "RKOTA02\0"              │
  *   │   version[16]   版本号字符串               │
  *   │   hw_type[16]   硬件型号（防刷错型号砖机）   │
- *   │   pkg_size      u32  包总长               │
+ *   │   pkg_size      u32  body 总长（不含签名）  │
  *   │   item_count    u32  子镜像数（≤4）        │
  *   │   items[4] × 40 字节                      │
  *   │     name[16]    如 "boot" / "rootfs"      │
- *   │     offset      u32  在包内的字节偏移       │
- *   │     size        u32  镜像字节数            │
- *   │     md5[16]     该镜像内容的 MD5（二进制）   │
+ *   │     offset      u32  密文起始偏移           │
+ *   │     size        u32  明文镜像字节数         │
+ *   │     md5[16]     明文镜像的 MD5（二进制）     │
  *   ├──────────────────────────────────────────┤ 偏移 208
- *   │  子镜像数据（boot.img / rootfs.img ...）    │
+ *   │ 加密扩展（固定 532 字节）                  │
+ *   │   alg / chunk_size / salt / wrapped key   │
+ *   ├──────────────────────────────────────────┤
+ *   │ 分块密文（每块 ciphertext + 16B tag）      │
  *   ├──────────────────────────────────────────┤
  *   │  sig_size  u32                            │  ← 签名扩展（见 ota_verify.h）
  *   │  signature 256 字节（RSA-2048）            │
  *   └──────────────────────────────────────────┘
  * @endcode
+ *
+ * @par 分块加密参数（必须与打包脚本逐项一致）
+ *   - 每包随机 256-bit DEK，RSA-OAEP-SHA256 包装后放入扩展；
+ *   - 每个子镜像按 64 KiB 分块，AES-256-GCM 加密；
+ *   - nonce = salt[8] || item_index[1] || chunk_index[3]（大端）；
+ *   - AAD = 加密扩展原文 || item_index / chunk_index / 明文块长（三个 u32）；
+ *   - 块的存储顺序为 ciphertext || tag，item 密文总长为
+ *     plain_size + ceil(plain_size / chunk_size) * 16。
+ *
+ * @note 包头元数据（名字、偏移、大小、MD5）由外层 RSA 签名保护；GCM 的
+ *       AAD 只绑定加密扩展与块位置。设备必须"先验签、再解密"，这样
+ *       无需在 AAD 中重复绑定包头字段，也能避免头字段被篡改后仍被信任。
  *
  * @par 为什么长度字段都是 u32 而不是 u64
  * 单包上限 4GB。rootfs 镜像实测约 400MB，余量充足；
@@ -47,11 +63,13 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#include "lib/ota/ota_crypto.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define OTA_PKG_MAGIC       "RKOTA01"   /**< 8 字节含结尾 '\0' */
+#define OTA_PKG_MAGIC       "RKOTA02"   /**< 8 字节含结尾 '\0' */
 #define OTA_PKG_ITEM_SIZE   40u         /**< 单个子镜像条目字节数 */
 #define OTA_PKG_MAX_ITEMS   4u          /**< 最多 4 个子镜像 */
 #define OTA_PKG_NAME_LEN    16u         /**< 名字字段长度 */
@@ -59,6 +77,19 @@ extern "C" {
 /** 包头总长（见文件头算式，不要改成 128）*/
 #define OTA_PKG_HDR_SIZE    (8u + 16u + 16u + 4u + 4u + \
                              (OTA_PKG_MAX_ITEMS * OTA_PKG_ITEM_SIZE))
+
+/** 当前包加密算法（AES-256-GCM + RSA-OAEP-SHA256 包装 DEK）*/
+#define OTA_PKG_ENC_ALG_AES256_GCM_RSA_OAEP  1u
+
+/** 明文分块大小 */
+#define OTA_PKG_ENC_CHUNK_SIZE               (64u * 1024u)
+
+/** nonce 前缀随机盐长度 */
+#define OTA_PKG_ENC_SALT_LEN                 8u
+
+/** 加密扩展总长（与 ota_pkg_enc_ext_t 一致）*/
+#define OTA_PKG_ENC_EXT_SIZE                 (4u + 4u + 8u + 4u + \
+                                              OTA_CRYPTO_WRAPPED_KEY_MAX)
 
 /**
  * @brief   单个子镜像条目
@@ -69,8 +100,8 @@ extern "C" {
 typedef struct __attribute__((packed))
 {
     char     ac_name[OTA_PKG_NAME_LEN];  /**< 名字，不足补 '\0' */
-    uint32_t u32_offset;                 /**< 在包内的字节偏移 */
-    uint32_t u32_size;                   /**< 镜像字节数 */
+    uint32_t u32_offset;                 /**< 密文起始偏移 */
+    uint32_t u32_size;                   /**< 明文镜像字节数 */
     uint8_t  au8_md5[16];                /**< 内容 MD5（二进制，非 hex）*/
 } ota_pkg_item_t;
 
@@ -79,13 +110,27 @@ typedef struct __attribute__((packed))
  */
 typedef struct __attribute__((packed))
 {
-    char           ac_magic[8];          /**< "RKOTA01\0" */
+    char           ac_magic[8];          /**< "RKOTA02\0" */
     char           ac_version[16];       /**< 版本号 */
     char           ac_hw_type[16];       /**< 硬件型号 */
-    uint32_t       u32_pkg_size;         /**< 包总长（不含签名扩展）*/
+    uint32_t       u32_pkg_size;         /**< body 总长（不含签名扩展）*/
     uint32_t       u32_item_count;       /**< 子镜像数 */
     ota_pkg_item_t ast_items[OTA_PKG_MAX_ITEMS];
 } ota_pkg_header_t;
+
+/**
+ * @brief   紧跟在 208 字节包头后的加密扩展
+ * @note    wrapped key 不足 OTA_CRYPTO_WRAPPED_KEY_MAX 时尾部补 0；
+ *          打包脚本使用同样的定长布局，避免偏移不确定。
+ */
+typedef struct __attribute__((packed))
+{
+    uint32_t u32_alg;                          /**< OTA_PKG_ENC_ALG_* */
+    uint32_t u32_chunk_size;                   /**< 明文分块大小 */
+    uint8_t  au8_salt[OTA_PKG_ENC_SALT_LEN];   /**< nonce 前缀随机盐 */
+    uint32_t u32_wrapped_key_len;              /**< 包装后的 DEK 长度 */
+    uint8_t  au8_wrapped_key[OTA_CRYPTO_WRAPPED_KEY_MAX];
+} ota_pkg_enc_ext_t;
 
 /*
  * ★ 编译期把关：包头必须恰好 208 字节。
@@ -95,6 +140,10 @@ typedef struct __attribute__((packed))
  */
 #if (OTA_PKG_HDR_SIZE != 208u)
 #error "OTA 包头必须是 208 字节，与 tools/build_ota_pkg.py 的打包格式不符"
+#endif
+
+#if (OTA_PKG_ENC_EXT_SIZE != 532u)
+#error "OTA 加密扩展必须是 532 字节，与 tools/build_ota_pkg.py 的打包格式不符"
 #endif
 
 /** 校验包头合法性（magic / 数量 / 长度自洽）*/
@@ -124,8 +173,10 @@ int32_t ota_pkg_check_header(const ota_pkg_header_t *pst_hdr);
 int32_t ota_pkg_is_diff(const ota_pkg_header_t *pst_hdr);
 
 /**
- * @brief   读包文件头
+ * @brief   读包文件头并校验加密扩展
  * @return  0 成功；-1 打不开/读不全/校验失败
+ * @note    本函数不验签、不解密，不需要设备私钥；生产流程必须先调用
+ *          ota_verify_pkg() 验签，再进入解包/解密阶段。
  */
 int32_t ota_pkg_parse(const char *str_pkg_path, ota_pkg_header_t *pst_hdr);
 
@@ -136,6 +187,9 @@ int32_t ota_pkg_parse(const char *str_pkg_path, ota_pkg_header_t *pst_hdr);
  * @param   ppu8_data     出参：malloc 的缓冲（调用方 free）
  * @param   pu32_size     出参：镜像字节数
  * @return  0 成功；-1 失败（未找到/读错误/内存不足）
+ * @note    ★ 本函数会用设备私钥解包 DEK 并做 AES-256-GCM 解密；
+ *          调用方必须先完成整包验签（ota_verify_pkg），否则不要把
+ *          未认证的密文送进来。
  * @note    ★ 用出参返回大小而不是"返回 long 当长度"：
  *          旧版把 -1 当错误码、正数当长度，但这让"0 字节镜像"
  *          无法与错误区分。分区镜像不可能是 0 字节，
@@ -158,8 +212,9 @@ int32_t ota_pkg_extract(const char *str_pkg_path, const char *str_name,
 int32_t ota_pkg_has_item(const char *str_pkg_path, const char *str_name);
 
 /**
- * @brief   按条目下标取子镜像（供遍历全部条目用）
+ * @brief   按条目下标解密并取出明文子镜像（供遍历全部条目用）
  * @return  0 成功；-1 失败
+ * @note    同 ota_pkg_extract：调用方必须先验签；本函数不做条目 MD5 比对。
  */
 int32_t ota_pkg_extract_index(const char *str_pkg_path,
                               const ota_pkg_header_t *pst_hdr,
@@ -183,8 +238,10 @@ int32_t ota_pkg_extract_index(const char *str_pkg_path,
  *                    算法本身不校验 base，用错 base 会静默产出错结果）
  *          用 extract 会拿补丁数据去比对，**永远不相等** → 永远提取失败。
  *
- *          ⚠️ 代价：本函数不做内容校验。差分包的完整性由另两层保证：
- *             ① 整包验签（覆盖包头 + 补丁数据）② 还原后比对 md5 字段。
+ *          ⚠️ 代价：本函数不做内容 MD5 校验。差分包的完整性由另两层保证：
+ *             ① 整包验签 + AES-GCM（覆盖包头 + 加密扩展 + 补丁密文）
+ *             ② 还原后比对 md5 字段。
+ *          调用方仍须先验签，再调用本函数解密。
  */
 int32_t ota_pkg_extract_raw(const char *str_pkg_path, const char *str_name,
                             uint8_t **ppu8_data, uint32_t *pu32_size);

@@ -35,7 +35,7 @@
 | **WebRTC** | 基于 GStreamer `webrtcbin` 的视频预览与双向音频；支持 STUN/TURN、反向 WebSocket 信令 |
 | **音频** | ALSA 采集/播放、Opus 编码、SpeexDSP AEC + 降噪（NS）；全双工通话链路 |
 | **智能分析** | Rockchip `libmd_share.so` 移动侦测；RKNN 双输出 YOLOv8 目标检测（模型需自行提供） |
-| **OTA** | A/B 双槽、RSA-2048 验签、MD5 校验、断点续传、bsdiff 差分、状态持久化、启动确认与自动回滚 |
+| **OTA** | A/B 双槽、AES-256-GCM 固件包加密、RSA-2048 验签、MD5 校验、断点续传、bsdiff 差分、状态持久化、启动确认与自动回滚 |
 | **可靠性** | `cam_mgr` 进程看护；Unix socket 心跳；媒体/升级进程隔离 |
 | **固件集成** | Yocto `meta-cam` 层、init 启动脚本、A/B 分区与 `update.img` 打包 |
 
@@ -81,7 +81,7 @@ flowchart TB
 ## 工程看点
 
 - **自研 RTSP 服务端**：单线程 epoll + TCP 交织 + IDR 对齐；录像回放把多段 fMP4 还原成连续时间轴。
-- **A/B OTA 的安全设计**：只写备槽、切槽是最后一步；验签覆盖包头与数据；断电续升；差分失败自动回落全量；连续启动失败由 SPL 回滚。
+- **A/B OTA 的安全设计**：只写备槽、切槽是最后一步；先验签再解密；验签覆盖包头、加密扩展与密文；断电续升；差分失败自动回落全量；连续启动失败由 SPL 回滚。
 - **进程治理**：`cam_mgr` 用抽象命名空间 Unix socket + `SCM_CREDENTIALS` 做心跳，身份来自内核，不可伪造。
 - **可解释的文档**：仓库里保留了从零讲起的设计文档和排障复盘，包括**被证伪的假设**，比只写“最终答案”更有参考价值。
 
@@ -176,7 +176,7 @@ sh app/tools/run_unit_tests.sh
 - **Rockchip RKNN Runtime** 的 LICENSE 是厂商的 Copyright Statement，不是标准开源许可；分发前请确认。
 - YOLOv8 派生的 RKNN 模型**不随仓库分发**；若自行启用 NPU 检测，请确认 Ultralytics 等许可证要求。
 
-> OTA 签名私钥**不应**进入仓库。请运行 `app/tools/gen_ota_keys.sh` 生成自己的密钥对，并替换内置公钥。
+> OTA 签名私钥和设备解密私钥**都不应**进入仓库。分别运行 `app/tools/gen_ota_keys.sh`（发布签名）与 `app/tools/gen_ota_dev_key.sh`（设备加密），并按 `app/lib/ota/README.md` 部署设备私钥。
 > 文档中的示例 IP、证书、token 仅用于本地调试，不要用于生产。
 
 ## 许可证

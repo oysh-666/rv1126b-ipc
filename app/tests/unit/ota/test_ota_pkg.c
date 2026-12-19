@@ -21,7 +21,7 @@
  */
 
 #include "lib/ota/ota_pkg.h"
-#include "lib/ota/ota_md5.h"
+#include "tests/unit/ota/ota_test_pkg.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -73,16 +73,14 @@ static uint8_t *make_image(uint32_t st_len, uint8_t u8_seed)
 }
 
 /**
- * @brief   按设备端约定的格式写一个 OTA 包
+ * @brief   用测试打包脚本写一个 v2 加密包（未签名）
  * @param   str_path       输出路径
  * @param   ac_names[]     条目名数组
  * @param   apu8_datas[]   条目数据数组
  * @param   au32_sizes[]   条目长度数组
  * @param   u32_count      条目数
- * @note    ★ 这个函数是"测试侧的打包器"，独立实现一遍格式 ——
- *          若它直接用 ota_pkg.c 的常量算偏移，就变成"自己验自己"。
- *          这里刻意把 208/48/40 这些数字**硬编码**，
- *          与设备端头文件里的算式互为独立对照。
+ * @note    v2 包必须包含加密扩展和分块密文，因此这里复用测试打包器
+ *          （其底层调用生产加密模块）；测试随后可独立篡改包头/密文。
  */
 static void write_pkg(const char *str_path,
                       const char *ast_names[],
@@ -90,53 +88,30 @@ static void write_pkg(const char *str_path,
                       const uint32_t au32_sizes[],
                       uint32_t u32_count)
 {
-    FILE    *pst_file;
-    uint8_t  au8_hdr[208];
-    uint32_t u32_off = 208u;
-    uint32_t u32_i;
+    ota_test_item_t ast_items[4];
+    uint32_t        u32_i;
 
-    memset(au8_hdr, 0, sizeof(au8_hdr));
-
-    /* magic + version + hw_type */
-    memcpy(&au8_hdr[0], "RKOTA01\0", 8u);
-    memcpy(&au8_hdr[8], "1.0.1", 5u);
-    memcpy(&au8_hdr[24], "RV1126B", 7u);
-
-    /* pkg_size 先占位，最后回填 */
-    memcpy(&au8_hdr[40], &u32_off, 4u);         /* 占位 */
-    memcpy(&au8_hdr[44], &u32_count, 4u);
-
-    for (u32_i = 0u; u32_i < u32_count; u32_i++)
+    if (u32_count > 4u)
     {
-        uint32_t u32_base = 48u + u32_i * 40u;
-        uint8_t  au8_md5[16];
-
-        memcpy(&au8_hdr[u32_base], ast_names[u32_i], strlen(ast_names[u32_i]));
-        memcpy(&au8_hdr[u32_base + 16u], &u32_off, 4u);
-        memcpy(&au8_hdr[u32_base + 20u], &au32_sizes[u32_i], 4u);
-
-        ota_md5_buffer(apu8_datas[u32_i], au32_sizes[u32_i], au8_md5);
-        memcpy(&au8_hdr[u32_base + 24u], au8_md5, 16u);
-
-        u32_off += au32_sizes[u32_i];
+        printf("  FATAL 条目数超过 4\n");
+        exit(2);
     }
 
-    /* 回填 pkg_size（= 最后一个镜像结束处）*/
-    memcpy(&au8_hdr[40], &u32_off, 4u);
+    memset(ast_items, 0, sizeof(ast_items));
+    for (u32_i = 0u; u32_i < u32_count; u32_i++)
+    {
+        ast_items[u32_i].str_name = ast_names[u32_i];
+        ast_items[u32_i].pu8_data = apu8_datas[u32_i];
+        ast_items[u32_i].u32_size = au32_sizes[u32_i];
+        ast_items[u32_i].str_md5_hex = NULL;
+    }
 
-    pst_file = fopen(str_path, "wb");
-    if (NULL == pst_file)
+    if (0 != ota_test_pkg_write(str_path, "1.0.1", "RV1126B",
+                                ast_items, u32_count))
     {
         printf("  FATAL 无法创建 %s\n", str_path);
         exit(2);
     }
-
-    (void)fwrite(au8_hdr, 1u, 208u, pst_file);
-    for (u32_i = 0u; u32_i < u32_count; u32_i++)
-    {
-        (void)fwrite(apu8_datas[u32_i], 1u, au32_sizes[u32_i], pst_file);
-    }
-    (void)fclose(pst_file);
 
     return;
 }
@@ -174,9 +149,20 @@ static void test_parse_and_extract(void)
     CHECK(0 == s32_ret, "parse 应成功，实得 %d", s32_ret);
     CHECK(2u == st_hdr.u32_item_count, "item_count = %u，期望 2",
           st_hdr.u32_item_count);
-    CHECK((208u + u32_boot_size + u32_rootfs_size) == st_hdr.u32_pkg_size,
-          "pkg_size = %u，期望 %u", st_hdr.u32_pkg_size,
-          208u + u32_boot_size + u32_rootfs_size);
+    {
+        uint32_t u32_boot_cipher = u32_boot_size +
+            ((u32_boot_size + OTA_PKG_ENC_CHUNK_SIZE - 1u) /
+             OTA_PKG_ENC_CHUNK_SIZE) * OTA_CRYPTO_GCM_TAG_LEN;
+        uint32_t u32_rootfs_cipher = u32_rootfs_size +
+            ((u32_rootfs_size + OTA_PKG_ENC_CHUNK_SIZE - 1u) /
+             OTA_PKG_ENC_CHUNK_SIZE) * OTA_CRYPTO_GCM_TAG_LEN;
+        uint32_t u32_expect_size = OTA_PKG_HDR_SIZE + OTA_PKG_ENC_EXT_SIZE +
+                                   u32_boot_cipher + u32_rootfs_cipher;
+
+        CHECK(u32_expect_size == st_hdr.u32_pkg_size,
+              "pkg_size = %u，期望 %u", st_hdr.u32_pkg_size,
+              u32_expect_size);
+    }
 
     /* 提取并逐字节比对 */
     {
@@ -400,8 +386,9 @@ static void test_corrupt_pkg_rejected(void)
         FILE *pst_file = fopen(TMP_PKG, "r+b");
         if (NULL != pst_file)
         {
-            /* 改镜像数据区的第一个字节（数据从 208 开始）*/
-            (void)fseeko(pst_file, 208, SEEK_SET);
+            /* 改第一个条目密文中的一个字节（数据从加密扩展之后开始）*/
+            (void)fseeko(pst_file,
+                         OTA_PKG_HDR_SIZE + OTA_PKG_ENC_EXT_SIZE, SEEK_SET);
             (void)fputc(0xAB, pst_file);
             (void)fclose(pst_file);
         }
@@ -425,7 +412,7 @@ static void test_corrupt_pkg_rejected(void)
         FILE *pst_file = fopen(TMP_PKG, "wb");
         if (NULL != pst_file)
         {
-            (void)fwrite("RKOTA01", 1u, 7u, pst_file);
+            (void)fwrite("RKOTA02", 1u, 7u, pst_file);
             (void)fclose(pst_file);
         }
     }
@@ -433,6 +420,110 @@ static void test_corrupt_pkg_rejected(void)
 
     free(pu8_data);
     (void)remove(TMP_PKG);
+    return;
+}
+
+/* ================================================================
+ * ②B 加密格式边界：多块、扩展字段、GCM tag、错误设备密钥
+ * ================================================================ */
+
+static void test_encrypted_format_edges(void)
+{
+    const uint32_t   u32_size = 130000u;    /* > 2 个 64KiB 块 */
+    uint8_t         *pu8_data;
+    uint8_t         *pu8_out = NULL;
+    uint32_t         u32_out_size = 0u;
+    ota_test_item_t  st_item;
+    ota_pkg_header_t st_hdr;
+    FILE            *pst_file;
+    char             ac_cmd[512];
+    const char      *str_wrong_priv = "/tmp/ut_ota_wrong_priv.pem";
+    const char      *str_wrong_pub = "/tmp/ut_ota_wrong_pub.pem";
+    int32_t          s32_ret;
+    int32_t          s32_n;
+
+    printf("\n--- ②B 加密格式边界 ---\n");
+
+    pu8_data = make_image(u32_size, 0x5Au);
+    st_item.str_name = "boot";
+    st_item.pu8_data = pu8_data;
+    st_item.u32_size = u32_size;
+    st_item.str_md5_hex = NULL;
+
+    /* 多块解密：64KiB + 64KiB + 剩余 16 字节，验证分块循环与尾部块 */
+    CHECK(0 == ota_test_pkg_write(TMP_PKG, "1.0.0", "RV1126B",
+                                  &st_item, 1u), "造多块包失败");
+    if (0 == ota_pkg_parse(TMP_PKG, &st_hdr))
+    {
+        uint32_t u32_expect = OTA_PKG_HDR_SIZE + OTA_PKG_ENC_EXT_SIZE +
+                              u32_size + 2u * OTA_CRYPTO_GCM_TAG_LEN;
+
+        CHECK(u32_expect == st_hdr.u32_pkg_size,
+              "多块包 pkg_size = %u，期望 %u", st_hdr.u32_pkg_size,
+              u32_expect);
+        CHECK(0 == ota_pkg_extract(TMP_PKG, "boot", &pu8_out,
+                                   &u32_out_size),
+              "多块包应能正确解密");
+        CHECK((u32_size == u32_out_size) &&
+              (0 == memcmp(pu8_data, pu8_out, u32_size)),
+              "多块解密内容应与明文一致");
+    }
+    else
+    {
+        CHECK(0, "多块包应能解析");
+    }
+    free(pu8_out);
+    pu8_out = NULL;
+
+    /* 加密扩展 alg 被改：必须在解析阶段拒绝 */
+    CHECK(0 == ota_test_pkg_write(TMP_PKG, "1.0.0", "RV1126B",
+                                  &st_item, 1u), "造包失败");
+    pst_file = fopen(TMP_PKG, "r+b");
+    if (NULL != pst_file)
+    {
+        (void)fseeko(pst_file, OTA_PKG_HDR_SIZE, SEEK_SET);
+        (void)fputc(2, pst_file);
+        (void)fclose(pst_file);
+    }
+    CHECK(-1 == ota_pkg_parse(TMP_PKG, &st_hdr), "alg 非法应被拒绝");
+
+    /* 改第一块 GCM tag（密文首块 tag 紧跟 64KiB 明文密文） */
+    CHECK(0 == ota_test_pkg_write(TMP_PKG, "1.0.0", "RV1126B",
+                                  &st_item, 1u), "造包失败");
+    pst_file = fopen(TMP_PKG, "r+b");
+    if (NULL != pst_file)
+    {
+        (void)fseeko(pst_file,
+                     OTA_PKG_HDR_SIZE + OTA_PKG_ENC_EXT_SIZE +
+                     OTA_PKG_ENC_CHUNK_SIZE, SEEK_SET);
+        (void)fputc(0x00, pst_file);
+        (void)fclose(pst_file);
+    }
+    s32_ret = ota_pkg_extract(TMP_PKG, "boot", &pu8_out, &u32_out_size);
+    free(pu8_out);
+    pu8_out = NULL;
+    CHECK(-1 == s32_ret, "篡改 GCM tag 应拒绝解密");
+
+    /* 用另一把设备公钥加密的包：本机设备私钥必须解不开 */
+    s32_n = snprintf(ac_cmd, sizeof(ac_cmd),
+                     "openssl genrsa -out %s 2048 2>/dev/null && "
+                     "openssl rsa -in %s -pubout -out %s 2>/dev/null",
+                     str_wrong_priv, str_wrong_priv, str_wrong_pub);
+    CHECK((s32_n > 0) && ((size_t)s32_n < sizeof(ac_cmd)),
+          "生成错误密钥命令过长");
+    CHECK(0 == system(ac_cmd), "生成错误设备密钥失败");
+    CHECK(0 == ota_test_pkg_write_key(TMP_PKG, "1.0.0", "RV1126B",
+                                      &st_item, 1u, str_wrong_pub),
+          "错误公钥包应能打包（格式合法）");
+    s32_ret = ota_pkg_extract(TMP_PKG, "boot", &pu8_out, &u32_out_size);
+    free(pu8_out);
+    pu8_out = NULL;
+    CHECK(-1 == s32_ret, "错误设备私钥应无法解包");
+
+    (void)remove(str_wrong_priv);
+    (void)remove(str_wrong_pub);
+    (void)remove(TMP_PKG);
+    free(pu8_data);
     return;
 }
 
@@ -693,6 +784,7 @@ int main(void)
     test_parse_and_extract();
     test_has_item_and_capacity();
     test_corrupt_pkg_rejected();
+    test_encrypted_format_edges();
     test_write_partition_and_verify();
     test_used_size();
     test_backup();

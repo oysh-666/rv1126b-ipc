@@ -1,7 +1,8 @@
-# lib/ota —— 固件升级（A/B 双槽 · 签名校验 · 差分下载）
+# lib/ota —— 固件升级（A/B 双槽 · AES-256-GCM 加密 · 签名校验 · 差分下载）
 
 RV1126B IPC 的 OTA 升级库。设备侧实现，配合 `app/tools/build_ota_pkg.py`
-（打包）与 `app/tools/build_ota_diff.py`（差分打包）。
+（打包）与 `app/tools/build_ota_diff.py`（差分打包）。当前包格式为
+**RKOTA02 加密格式**；旧的明文包格式已移除，设备不再接受。
 
 ---
 
@@ -9,6 +10,7 @@ RV1126B IPC 的 OTA 升级库。设备侧实现，配合 `app/tools/build_ota_pk
 
 **只往"备用槽"写、写完全部校验通过才切槽**，因此任何中途失败（断电、
 网络断、校验不过）设备都还能正常启动；再用**差分下载**把流量降到 1/5。
+固件内容以 AES-256-GCM 加密，设备必须先通过 RSA 验签再解密。
 
 ---
 
@@ -30,6 +32,7 @@ graph TD
     E --> H
 
     G --> J["ota_md5.c<br/>MD5"]
+    G --> O["ota_crypto.c<br/>AES-GCM / RSA-OAEP"]
     D --> K["ota_verify.c<br/>RSA-2048 验签"]
     D --> L["ota_slot.c<br/>A/B 槽位（misc）"]
     E --> L
@@ -61,7 +64,7 @@ sequenceDiagram
     A->>S: probe（misc 可读写?）
     Note over A: 不可写就立刻失败<br/>（否则会白写整个固件）
     A->>D: 下载（断点续传）
-    A->>A: 校验：各镜像 MD5 + 整包 RSA 签名
+    A->>A: 先整包验签；再解 DEK、AES-GCM 解密并核对镜像 MD5
     A->>P: 写 uboot_b → boot_b → rootfs_b（含回读校验）
     A->>S: 切槽（priority=15, tries=3）
     A->>U: reboot()
@@ -74,6 +77,47 @@ sequenceDiagram
 差分路径（`ota_diff.c`）是同样的骨架，只是把"下载整包"换成
 "下载补丁 + 本地 bspatch 还原"。任何一步失败都返回 `OTA_DIFF_NEED_FULL`
 **回落全量** —— 差分只是流量优化，它的"用不了"属于正常流程。
+
+### 3.1 加密包格式与设备密钥（开发阶段）
+
+当前包格式为 **RKOTA02**，设备只接受该格式：
+
+```
+[基础包头 208B][加密扩展 532B][各镜像分块密文][sig_size 4B][RSA 签名 256B]
+```
+
+- **加密**：每包随机生成 256-bit DEK；每个镜像按 64 KiB 分块，用
+  AES-256-GCM 加密。块存储为 `ciphertext || 16B tag`。
+- **DEK 保护**：DEK 用设备 RSA 公钥做 OAEP-SHA256 包装，放进加密扩展。
+  设备侧只用对应私钥解包 DEK。
+- **防篡改**：nonce = `salt[8] || item_index[1] || chunk_index[3]`（大端）；
+  GCM AAD 绑定加密扩展、条目下标、块下标和明文块长。外层 RSA-2048
+  SHA-256 签名覆盖"包头 + 加密扩展 + 全部分块密文"。
+- **验签顺序**：设备必须**先验整包签名，再解密**。包头元数据（名字、
+  密文偏移、明文长度、MD5）由外层签名保护，不放进 AAD，避免重复绑定。
+- **MD5 语义保持不变**：全量包条目 `md5` 是明文镜像的 MD5；差分包条目
+  `md5` 是还原后新镜像的 MD5。AES-GCM 的 tag 负责密文完整性。
+
+### 设备密钥的生成与部署（开发阶段文件方案）
+
+```sh
+# 1) 在开发机生成设备密钥对（发布签名私钥是另一对密钥，不要复用）
+sh app/tools/gen_ota_dev_key.sh
+
+# 2) 打包机：设备公钥默认放发布签名私钥同目录，脚本会自动读取
+#    app/lib/ota/keys/ota_device_public.pem
+
+# 3) 烧录包含新 ota_main 的固件后，把设备私钥推到 /userdata：
+adb shell mkdir -p /userdata/ota
+adb push app/lib/ota/keys/ota_device_private.pem \
+         /userdata/ota/device_private.pem
+adb shell chmod 600 /userdata/ota/device_private.pem
+```
+
+> 设备私钥默认路径为 `/userdata/ota/device_private.pem`（可用
+> `OTA_DEVICE_KEY_PATH` 编译期覆盖）。**设备私钥与 OTA 发布签名私钥都不得
+> 入库**；开发阶段是 root 可读的 PEM 文件，正式产品应迁到 OTP/TEE/安全存储。
+> 旧明文包已删除兼容代码，不能与新版 `ota_main` 混用。
 
 ---
 
@@ -88,7 +132,9 @@ sequenceDiagram
 | **旧槽 priority 只降不置 0** | 保留回滚通路：新槽连续失败时 SPL 能自动切回旧槽。 |
 | **状态文件"临时文件 + fsync + rename"** | 直接 `fopen(...,"w")` 先截断再写，掉电会丢全部进度（甚至变成空文件）。 |
 | **断点状态与文件实际大小交叉校验** | 状态说到 8MB 而文件只有 6MB（掉电丢数据）时，必须下调断点，否则续传会拼出"中间有空洞"的包。 |
-| **验签覆盖"包头 + 全部数据"** | 只签数据的话，攻击者可改包头里的 MD5 去匹配篡改内容，MD5 校验形同虚设。 |
+| **验签覆盖"包头 + 加密扩展 + 全部密文"** | 只签密文的话，攻击者可改包头里的 MD5、偏移和长度去匹配篡改内容；设备必须先验签再解密。 |
+| **AES-256-GCM 分块加密** | 每包随机 DEK，64KiB 分块，tag 随块存储；AAD 绑定加密扩展与块位置，避免跨块/跨条目拼接。 |
+| **DEK 用设备 RSA 公钥包装** | 发布签名私钥与设备解密私钥分离：打包机只能加密，设备只能解密；开发阶段用文件私钥，后续可换 OTP/TEE。 |
 | **验签用流式接口（256KB 缓冲）** | 包可达 400MB，而设备只有 1GB RAM 且同时在跑采集/编码/录像。 |
 | **差分不做断电续升** | 还原产物在 tmpfs（重启即丢），而"下载"本身已有断点续传。全量路径有完整续升，差分失败回落过去即可。 |
 | **`OTA_DIFF_NEED_FULL` 是正常返回值** | 若把它当错误，上层就不去走全量 → 设备永远升不了级。 |
@@ -119,7 +165,8 @@ sequenceDiagram
 | `ota_file.c/h` | 原子写（`.tmp` → fsync → rename）、读首行、流式拷贝、建目录。 |
 | `ota_md5.c/h` | MD5（RFC 1321，支持区间计算 —— 分区回读校验要用）。 |
 | `ota_verify.c/h` | RSA-2048 + SHA256 验签（内置公钥）、硬件型号校验。 |
-| `ota_pkg.c/h` | 升级包格式解析、子镜像提取、分区写入 + 回读校验、容量查询。 |
+| `ota_crypto.c/h` | RSA-OAEP-SHA256 解包 DEK、AES-256-GCM 分块解密、敏感数据清零。 |
+| `ota_pkg.c/h` | v2 加密包格式解析、DEK 解包/分块解密、分区写入 + 回读校验、容量查询。 |
 | `ota_slot.c/h` | A/B 槽位（misc 的 AVB 元数据）：读当前槽、切槽、标记成功。 |
 | `ota_state.c/h` | 升级阶段持久化：断电续升的依据 + 专用日志。 |
 | `ota_version.c/h` | 本机版本读取、服务端最新版本查询、版本号比较。 |
@@ -138,6 +185,7 @@ sequenceDiagram
 ├── last_ota.log        本次升级完整日志
 ├── ota_diff_pkg.bin    差分包
 ├── ota_diff_dl.state   差分包下载断点
+├── device_private.pem  设备 OTA 解密私钥（开发阶段文件，600 权限）
 
 /tmp/ota_*.{patch,base,img}   差分还原中间产物（可重算）
 /etc/fw_version              当前运行版本（随固件发布，只读）★ 差分的 base
@@ -181,7 +229,7 @@ sh tools/run_unit_tests.sh          # 全项目
 | 套件 | 覆盖重点 |
 |---|---|
 | `ota_md5_test` | RFC 1321 官方向量、分块一致性、≥512MB 的长度计数边界 |
-| `ota_pkg_test` | 包头越界/溢出拒绝、分区回读只算写入长度 |
+| `ota_pkg_test` | 包头越界/溢出拒绝、加密扩展/密文范围校验、解密提取、分区回读只算写入长度 |
 | `ota_slot_test` | 32 字节 AVB 布局、CRC 大端、切槽后的回滚语义 |
 | `ota_verify_test` | 8 类负例（改包头、换私钥、型号前缀匹配…）|
 | `ota_state_test` | 原子写、非法内容整体拒绝、DONE 不算待续升 |
@@ -194,6 +242,8 @@ sh tools/run_unit_tests.sh          # 全项目
 
 打包私钥（`lib/ota/keys/ota_private.pem`）**绝不入库**（见 `.gitignore`）；
 公钥头文件 `ota_public_key.h` 由 `sh tools/gen_ota_keys.sh` 生成。
+设备加密私钥（`ota_device_private.pem`）同样**绝不入库**；
+设备公钥/私钥对由 `app/tools/gen_ota_dev_key.sh` 生成，公钥供打包机使用。
 
 ---
 
@@ -255,3 +305,11 @@ glibc 的 `FILE*` 与 fd 状态不一致，于是段错误（`SEGV in __GI__IO_f
 （curl-native 那个是 OpenSSL 3.0 编的，与宿主 1.1.1 链接会大量
 `undefined reference to EVP_...@OPENSSL_3.0.0`）。
 这套"头/库不同源"的做法**只在单测里可接受**；交叉编译走 cortexa53 sysroot，两边一致。
+
+### 8.7 打包/单测需要 Python cryptography 与本机 openssl
+
+全量包和差分包现在都会生成 AES-256-GCM 密文，打包脚本用 Python 的
+`cryptography` 2.8 兼容接口做 RSA-OAEP/AES-GCM；`openssl` 仍用于 RSA 签名和
+生成密钥。OTA 单测为了构造合法 v2 包会调用同一个加密模块，并在
+`/tmp/ut_ota_device/` 生成临时设备密钥（不碰生产密钥）。
+因此运行 OTA 单测前需要安装 `python3-cryptography`（以及 `openssl`）。

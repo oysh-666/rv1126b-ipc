@@ -96,32 +96,47 @@ static int32_t resolve_slots(char *pc_current, char *pc_target)
 }
 
 /**
- * @brief   校验已下载的包（全量包：各镜像 MD5；两类包：RSA 签名）
+ * @brief   校验已下载的包（先验签，再校验各子镜像）
  * @return  OTA_AGENT_OK / OTA_AGENT_ERR_VERIFY
+ *
+ * @note    v2 包的镜像内容是 AES-256-GCM 密文，解密前必须先通过外层
+ *          RSA 验签。否则会把未认证的密文交给解密和文件解析路径。
+ *          验签通过后，全量包再逐个条目解密并核对 MD5；差分包的
+ *          md5 字段表示"还原后新镜像"，此处不做内容比对。
  */
 static int32_t verify_pkg(const char *str_pkg_path)
 {
     ota_pkg_header_t st_hdr;
     int32_t          s32_ret;
 
-    /* ---- ① 包头解析 ---- */
+    /* ---- ① 先验整包签名（同时校验硬件型号和加密扩展）---- */
+    s32_ret = ota_verify_pkg(str_pkg_path);
+    if (OTA_VERIFY_OK != s32_ret)
+    {
+        if (OTA_VERIFY_ERR_MISMATCH == s32_ret)
+        {
+            CAM_LOG_ERR("ota_agent: ** signature mismatch -- package may be tampered, upgrade refused");
+        }
+        else
+        {
+            CAM_LOG("ota_agent: signature verify failed (ret=%d)", s32_ret);
+        }
+        return OTA_AGENT_ERR_VERIFY;
+    }
+
+    /* ---- ② 包头解析（同时验证加密扩展和密文范围）---- */
     if (0 != ota_pkg_parse(str_pkg_path, &st_hdr))
     {
         CAM_LOG("ota_agent: header parse failed (incomplete download?)");
         return OTA_AGENT_ERR_VERIFY;
     }
 
-    /* ---- ② 各子镜像的内容 MD5 ----
+    /* ---- ③ 全量包：逐条目解密并校验 MD5 / GCM tag ----
      *
-     * ★★ 只对**全量包**做：差分包的 md5 字段是"还原后新镜像"的 MD5
+     * ★★ 只对全量包做：差分包的 md5 字段是"还原后新镜像"的 MD5，
      *    而不是补丁数据的 MD5（见 ota_pkg_is_diff 的说明）。
-     *    对差分包做这一步会拿补丁去比对，**必然不等** ——
-     *    把一个完好的差分包报成"内容损坏/被篡改"，误导现场查服务端。
-     *    ★ 真机上就是靠这一条发现的（差分自测能过、verify 却失败）。
-     *
-     *    差分包的完整性由另两层保证：
-     *      ① 下面的签名（覆盖包头 + 全部补丁数据）
-     *      ② 还原后比对 md5 字段（那才是它的正确用途）*/
+     *    对差分包做这一步会拿补丁去比对，必然不等。
+     *    差分包的完整性由外层签名和还原后的 MD5 校验保证。*/
     if (0 == ota_pkg_is_diff(&st_hdr))
     {
         uint32_t u32_i;
@@ -136,15 +151,16 @@ static int32_t verify_pkg(const char *str_pkg_path)
                          OTA_PKG_NAME_LEN);
             ac_name[OTA_PKG_NAME_LEN] = '\0';
 
-            /* ★ ota_pkg_extract 内部会比对包头声明的 MD5 与实得内容的 MD5，
-             *   不匹配就返回 -1。所以"提取成功"即为"MD5 校验通过"。*/
+            /* ota_pkg_extract 内部完成 DEK 解包、分块 GCM 解密和明文
+             * MD5 校验；任一步失败都会返回 -1。*/
             s32_ret = ota_pkg_extract(str_pkg_path, ac_name, &pu8_data,
                                       &u32_size);
             free(pu8_data);
 
             if (0 != s32_ret)
             {
-                CAM_LOG("ota_agent: sub-image '%s' verify failed", ac_name);
+                CAM_LOG("ota_agent: sub-image '%s' decrypt/verify failed",
+                        ac_name);
                 return OTA_AGENT_ERR_VERIFY;
             }
         }
@@ -154,24 +170,6 @@ static int32_t verify_pkg(const char *str_pkg_path)
         CAM_LOG("ota_agent: diff package, the per-item MD5 is for the restored"
                 " image and cannot be checked here (signature covers the"
                 " patch data)");
-    }
-
-    /* ---- ③ RSA 签名 ----
-     * ★★ 这一步不能省：MD5 只能发现"传输损坏"，
-     *   挡不住"有人故意构造一个 MD5 自洽的恶意包"。
-     *   签名才是防篡改的屏障。*/
-    s32_ret = ota_verify_pkg(str_pkg_path);
-    if (OTA_VERIFY_OK != s32_ret)
-    {
-        if (OTA_VERIFY_ERR_MISMATCH == s32_ret)
-        {
-            CAM_LOG_ERR("ota_agent: ** signature mismatch -- package may be tampered, upgrade refused");
-        }
-        else
-        {
-            CAM_LOG("ota_agent: signature verify failed (ret=%d)", s32_ret);
-        }
-        return OTA_AGENT_ERR_VERIFY;
     }
 
     return OTA_AGENT_OK;
@@ -222,8 +220,9 @@ static int32_t write_item_to_slot(const char *str_pkg_path, const char *str_name
         if ((0 == ota_partition_capacity(ac_part, &u64_cap)) &&
             ((uint64_t)u32_size > u64_cap))
         {
-            CAM_LOG_ERR("ota_agent: ** image %u bytes exceeds %s capacity %llu bytes, write refused (it would run into the"
-                    "adjacent partition)",
+            CAM_LOG_ERR("ota_agent: ** image %u bytes exceeds %s capacity"
+                        " %llu bytes, write refused (it would run into the"
+                        " adjacent partition)",
                     u32_size, ac_part, (unsigned long long)u64_cap);
             free(pu8_data);
             return OTA_AGENT_ERR_WRITE;
@@ -304,7 +303,7 @@ static int32_t phase_download(const ota_agent_ctx_t *pst_ctx)
 }
 
 /**
- * @brief   阶段：校验包（各子镜像 MD5 + 整包 RSA 签名）
+ * @brief   阶段：校验包（整包 RSA 签名 → 解包/解密 → 各子镜像 MD5）
  * @return  OTA_AGENT_OK / OTA_AGENT_ERR_VERIFY
  */
 static int32_t phase_verify(void)
@@ -330,7 +329,7 @@ static int32_t phase_verify(void)
         return s32_ret;
     }
 
-    ota_state_log("verify passed (MD5 + signature)");
+    ota_state_log("verify passed (signature, AES-GCM decrypt, MD5)");
     return OTA_AGENT_OK;
 }
 

@@ -30,7 +30,7 @@
 
 #include "lib/ota/ota_verify.h"
 #include "lib/ota/ota_pkg.h"
-#include "lib/ota/ota_md5.h"
+#include "tests/unit/ota/ota_test_pkg.h"
 #include "lib/log/cam_log.h"
 
 #include <stdio.h>
@@ -184,24 +184,25 @@ static int32_t read_file(const char *str_path, uint8_t **ppu8_data,
  * @param   str_hw       包头里的 hw_type
  * @param   u32_pad      body 尾部额外填充字节数（用于验证流式跨越缓冲边界）
  * @return  body 长度（不含签名区）；0 表示失败
- * @note    ★ 用**独立实现**构造（硬编码 208/48/40），不走 ota_pkg.c 的常量，
- *          避免"自己验自己"。格式正确性由 ota_pkg_test 覆盖，
- *          这里只关心"签名是否能发现任何改动"。
+ * @note    ★ 测试打包辅助器构造合法的 RKOTA02 加密包；本测试独立用
+ *          openssl 对 body 签名，只关心"签名是否能发现任何改动"。
  */
 static uint32_t make_body(const char *str_path, const char *str_hw,
                           uint32_t u32_pad)
 {
-    const uint32_t u32_boot_size   = 4096u;
-    const uint32_t u32_rootfs_size = 20000u;
-    uint8_t       *pu8_boot;
-    uint8_t       *pu8_rootfs;
-    uint8_t        au8_hdr[208];
-    uint8_t       *pu8_pad;
-    FILE          *pst_file;
-    uint32_t       u32_off;
-    int32_t        s32_i;
+    const uint32_t       u32_boot_size = 4096u;
+    const uint32_t       u32_rootfs_size = 20000u;
+    uint8_t             *pu8_boot = NULL;
+    uint8_t             *pu8_rootfs = NULL;
+    ota_test_item_t      ast_items[2];
+    FILE                *pst_file = NULL;
+    uint8_t              au8_pad[1024];
+    uint32_t             u32_i;
+    int32_t              s32_i;
+    uint32_t             u32_left;
+    long                 s64_len;
 
-    pu8_boot   = (uint8_t *)malloc(u32_boot_size);
+    pu8_boot = (uint8_t *)malloc(u32_boot_size);
     pu8_rootfs = (uint8_t *)malloc(u32_rootfs_size);
     if ((NULL == pu8_boot) || (NULL == pu8_rootfs))
     {
@@ -219,93 +220,78 @@ static uint32_t make_body(const char *str_path, const char *str_hw,
         pu8_rootfs[s32_i] = (uint8_t)((s32_i * 5 + 1) & 0xFF);
     }
 
-    (void)memset(au8_hdr, 0, sizeof(au8_hdr));
-    (void)memcpy(&au8_hdr[0], "RKOTA01\0", 8u);
-    (void)memcpy(&au8_hdr[8], "9.9.9", 5u);
-    (void)memcpy(&au8_hdr[24], str_hw, strlen(str_hw));
+    ast_items[0].str_name = "boot";
+    ast_items[0].pu8_data = pu8_boot;
+    ast_items[0].u32_size = u32_boot_size;
+    ast_items[0].str_md5_hex = NULL;
+    ast_items[1].str_name = "rootfs";
+    ast_items[1].pu8_data = pu8_rootfs;
+    ast_items[1].u32_size = u32_rootfs_size;
+    ast_items[1].str_md5_hex = NULL;
 
-    u32_off = 208u + u32_boot_size + u32_rootfs_size + u32_pad;
-
-    /* pkg_size（含 pad）*/
-    (void)memcpy(&au8_hdr[40], &u32_off, 4u);
-    {
-        uint32_t u32_cnt = 2u;
-
-        (void)memcpy(&au8_hdr[44], &u32_cnt, 4u);
-    }
-
-    /* item 0 = boot */
-    {
-        uint8_t  au8_md5[16];
-        uint32_t u32_item_off = 208u;
-
-        (void)memcpy(&au8_hdr[48], "boot", 5u);
-        (void)memcpy(&au8_hdr[48 + 16], &u32_item_off, 4u);
-        (void)memcpy(&au8_hdr[48 + 20], &u32_boot_size, 4u);
-        ota_md5_buffer(pu8_boot, u32_boot_size, au8_md5);
-        (void)memcpy(&au8_hdr[48 + 24], au8_md5, 16u);
-    }
-
-    /* item 1 = rootfs */
-    {
-        uint8_t  au8_md5[16];
-        uint32_t u32_item_off = 208u + u32_boot_size;
-
-        (void)memcpy(&au8_hdr[88], "rootfs", 7u);
-        (void)memcpy(&au8_hdr[88 + 16], &u32_item_off, 4u);
-        (void)memcpy(&au8_hdr[88 + 20], &u32_rootfs_size, 4u);
-        ota_md5_buffer(pu8_rootfs, u32_rootfs_size, au8_md5);
-        (void)memcpy(&au8_hdr[88 + 24], au8_md5, 16u);
-    }
-
-    pst_file = fopen(str_path, "wb");
-    if (NULL == pst_file)
+    if (0 != ota_test_pkg_write(str_path, "9.9.9", str_hw, ast_items, 2u))
     {
         free(pu8_boot);
         free(pu8_rootfs);
         return 0u;
     }
 
-    (void)fwrite(au8_hdr, 1u, 208u, pst_file);
-    (void)fwrite(pu8_boot, 1u, u32_boot_size, pst_file);
-    (void)fwrite(pu8_rootfs, 1u, u32_rootfs_size, pst_file);
-
-    /* pad：用于验证"签名对象跨越读缓冲边界"时也正确。
-     * ★ 这是必要的：实现用 256KB 缓冲，若 body 远小于缓冲，
-     *   就永远走不到"多次 fread"的路径。
-     *   这里传 pad=600000（> 256KB）可以强制走多次循环。*/
     if (u32_pad > 0u)
     {
-        pu8_pad = (uint8_t *)malloc(u32_pad);
-        if (NULL == pu8_pad)
+        for (u32_i = 0u; u32_i < (uint32_t)sizeof(au8_pad); u32_i++)
         {
-            (void)fclose(pst_file);
+            au8_pad[u32_i] = (uint8_t)((u32_i * 11u + 3u) & 0xFFu);
+        }
+        pst_file = fopen(str_path, "ab");
+        if (NULL == pst_file)
+        {
             free(pu8_boot);
             free(pu8_rootfs);
             return 0u;
         }
-        for (s32_i = 0; s32_i < (int32_t)u32_pad; s32_i++)
+        u32_left = u32_pad;
+        while (u32_left > 0u)
         {
-            pu8_pad[s32_i] = (uint8_t)((s32_i * 11 + 3) & 0xFF);
+            size_t st_want = (u32_left < (uint32_t)sizeof(au8_pad))
+                           ? (size_t)u32_left : sizeof(au8_pad);
+            if (st_want != fwrite(au8_pad, 1u, st_want, pst_file))
+            {
+                (void)fclose(pst_file);
+                free(pu8_boot);
+                free(pu8_rootfs);
+                return 0u;
+            }
+            u32_left -= (uint32_t)st_want;
         }
-        (void)fwrite(pu8_pad, 1u, u32_pad, pst_file);
-        free(pu8_pad);
+        (void)fclose(pst_file);
     }
 
+    pst_file = fopen(str_path, "rb");
+    if (NULL == pst_file)
+    {
+        free(pu8_boot);
+        free(pu8_rootfs);
+        return 0u;
+    }
+    if (0 != fseeko(pst_file, 0, SEEK_END))
+    {
+        (void)fclose(pst_file);
+        free(pu8_boot);
+        free(pu8_rootfs);
+        return 0u;
+    }
+    s64_len = ftello(pst_file);
     (void)fclose(pst_file);
     free(pu8_boot);
     free(pu8_rootfs);
 
-    return u32_off;
+    if ((s64_len < 0) || ((uint64_t)UINT32_MAX < (uint64_t)s64_len))
+    {
+        return 0u;
+    }
+    return (uint32_t)s64_len;
 }
 
-/**
- * @brief   对已存在的包文件追加签名（用指定私钥）
- * @param   str_pkg_path  包路径（body 已存在）
- * @param   u32_body_len  body 长度
- * @param   str_priv_key  私钥路径
- * @return  0 成功；-1 失败
- */
 static int32_t sign_pkg(const char *str_pkg_path, uint32_t u32_body_len,
                         const char *str_priv_key)
 {
@@ -525,7 +511,7 @@ static void test_negative_tampering(void)
         return;
     }
 
-    /* ---- 3a. 改镜像数据的一个字节（偏移 500，落在 boot 镜像里）---- */
+    /* ---- 3a. 改分块密文的一个字节（第一个条目的密文首字节）---- */
     u32_body_len = make_body(PKG_PATH, "RV1126B", 0u);
     if ((0u != u32_body_len) && (0 == sign_pkg(PKG_PATH, u32_body_len, KEY_A_PRIV)))
     {
@@ -534,7 +520,7 @@ static void test_negative_tampering(void)
                   ota_verify_pkg_ex(PKG_PATH, pu8_der, u32_der_len, "RV1126B"),
               "（前置）未改动时应通过");
 
-        flip_byte(PKG_PATH, 500u);
+        flip_byte(PKG_PATH, OTA_PKG_HDR_SIZE + OTA_PKG_ENC_EXT_SIZE);
         s32_ret = ota_verify_pkg_ex(PKG_PATH, pu8_der, u32_der_len, "RV1126B");
         CHECK(OTA_VERIFY_ERR_MISMATCH == s32_ret,
               "改了镜像数据应报 MISMATCH，实得 %d", s32_ret);
@@ -542,7 +528,7 @@ static void test_negative_tampering(void)
 
     /* ---- 3b. ★★ 改【包头】里一个字节（版本号字段偏移 8）----
      *   这条证明"包头也在签名范围内"。
-     *   若实现只签镜像数据（不签包头），攻击者就能改包头里的 MD5
+     *   若实现只签密文（不签包头），攻击者就能改包头里的 MD5
      *   来匹配篡改后的数据 —— MD5 校验形同虚设。*/
     u32_body_len = make_body(PKG_PATH, "RV1126B", 0u);
     if ((0u != u32_body_len) && (0 == sign_pkg(PKG_PATH, u32_body_len, KEY_A_PRIV)))

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""
-build_ota_diff.py —— 生成 OTA 差分包（bsdiff + RSA 签名）
+"""build_ota_diff.py —— 生成 OTA 差分包（AES-256-GCM 加密 + bsdiff + RSA 签名）
 
 ★★ 与全量包的关键差异：条目内容不是"镜像"而是"bsdiff 补丁"，
    且条目的 md5 字段含义是 **"还原后【新镜像】应有的 MD5"**，
@@ -9,20 +8,23 @@ build_ota_diff.py —— 生成 OTA 差分包（bsdiff + RSA 签名）
    为什么：设备端还原完必须有个"验收标准"来确认 base 用对了。
    bsdiff 算法本身不校验 base —— 用错 base 会静默产出错误结果。
    所以把"期望的新镜像 MD5"放进包头，设备还原后比对。
-   （设备端的 ota_pkg_extract 仍会校验"补丁内容"的 MD5，
-     两者不冲突：包头 md5 字段是给还原后校验用的，
-     而 ota_pkg_extract 校验的是补丁数据本身 —— 见实现说明。）
+   设备端提取补丁必须用 ota_pkg_extract_raw（不做补丁 MD5 比对）；
+   补丁内容的完整性由 AES-GCM tag + 外层 RSA 签名保证。
 
-包格式（与全量包完全相同，复用 ota_pkg.c 的解析）：
+包格式（与全量包完全相同，见 app/lib/ota/ota_pkg.h）：
     ┌──────────────────────────┐
-    │ 包头 208B（magic/version/hw/pkg_size/item_count/items[4]）
+    │ 包头 208B（RKOTA02）       │
     ├──────────────────────────┤
-    │ uboot_diff  数据（bsdiff 补丁）
-    │ boot_diff   数据（bsdiff 补丁）
-    │ rootfs_diff 数据（bsdiff 补丁）
+    │ 加密扩展 532B              │
     ├──────────────────────────┤
-    │ sig_size u32 + signature 256B
+    │ uboot_diff / boot_diff /  │
+    │ rootfs_diff 的加密补丁     │
+    ├──────────────────────────┤
+    │ sig_size u32 + 签名 256B   │
     └──────────────────────────┘
+
+★★ 加密：与全量包一致，每包随机 DEK，64KiB 分块 AES-256-GCM，
+   DEK 用设备 RSA 公钥 OAEP-SHA256 包装。设备先验签、再解密。
 
 ★★ U-Boot 必须包含在每次升级里（差分包也不例外）原因：
    设备的 SPL 从 `uboot_<槽>` 读 U-Boot。若某次升级只更新了
@@ -40,16 +42,20 @@ build_ota_diff.py —— 生成 OTA 差分包（bsdiff + RSA 签名）
      即使每次带上也几乎不增加下载量。
 
 用法:
-    python3 build_ota_diff.py <base_uboot> <base_boot> <base_rootfs> \\
-                              <new_uboot>  <new_boot>  <new_rootfs> \\
-                              <from_ver> <to_ver> <out_pkg> [私钥]
+    python3 build_ota_diff.py <base_uboot> <base_boot> <base_rootfs> \
+                              <new_uboot>  <new_boot>  <new_rootfs> \
+                              <from_ver> <to_ver> <out_pkg> [私钥] [设备加密公钥]
+
+    # 设备加密公钥省略时，默认取私钥同目录的 ota_device_public.pem。
+    # 两者都由 app/tools/gen_ota_dev_key.sh 生成；设备私钥不进 git。
 
     # 例：
-    python3 app/tools/build_ota_diff.py \\
-        versions/1.0.1/uboot.img  versions/1.0.1/boot.img  versions/1.0.1/rootfs.img \\
-        out/Image/uboot.img       out/Image/boot.img      out/Image/rootfs.img \\
-        1.0.1 1.0.2 /tmp/diff_1.0.1_to_1.0.2.bin \\
-        app/lib/ota/keys/ota_private.pem
+    python3 app/tools/build_ota_diff.py \
+        versions/1.0.1/uboot.img  versions/1.0.1/boot.img  versions/1.0.1/rootfs.img \
+        out/Image/uboot.img       out/Image/boot.img      out/Image/rootfs.img \
+        1.0.1 1.0.2 /tmp/diff_1.0.1_to_1.0.2.bin \
+        app/lib/ota/keys/ota_private.pem \
+        app/lib/ota/keys/ota_device_public.pem
 """
 
 import hashlib
@@ -59,11 +65,7 @@ import subprocess
 import sys
 import tempfile
 
-MAGIC = b'RKOTA01\0'
-HDR_SIZE = 208
-ITEM_SIZE = 40
-NAME_LEN = 16
-MAX_ITEMS = 4
+import ota_pkg_format
 
 def md5_digest(data):
     return hashlib.md5(data).digest()
@@ -126,7 +128,7 @@ def sign_body(body, key_path):
 
 def build(base_uboot, base_boot, base_rootfs,
       new_uboot, new_boot, new_rootfs,
-      from_ver, to_ver, out_path, key_path):
+      from_ver, to_ver, out_path, key_path, enc_key_path):
     print("差分包 %s → %s" % (from_ver, to_ver))
 
     # ---- ① 生成三个补丁 ----
@@ -155,45 +157,10 @@ def build(base_uboot, base_boot, base_rootfs,
         ("rootfs_diff", rootfs_diff, md5_digest(new_rootfs_data)),
     ]
 
-    # ---- ③ 打包（格式与全量包完全相同）----
-    offset = HDR_SIZE
-    entries = []
-    for name, data, expect_md5 in items:
-        entries.append({
-            "name": name,
-            "offset": offset,
-            "size": len(data),
-            "md5": expect_md5,
-        })
-        offset += len(data)
-
-    body_size = offset
-
-    ver = to_ver.encode()[:15]
-    hw = b"RV1126B"
-
-    hdr = struct.pack("<8s16s16sII",
-                      MAGIC,
-                      ver + b"\0" * (16 - len(ver)),
-                      hw + b"\0" * (16 - len(hw)),
-                      body_size,
-                      len(entries))
-
-    for e in entries:
-        name = e["name"].encode()[:NAME_LEN]
-        hdr += struct.pack("<16sII16s",
-                           name + b"\0" * (NAME_LEN - len(name)),
-                           e["offset"], e["size"], e["md5"])
-
-    # 补零到固定 MAX_ITEMS 个条目（包头定长 208）
-    for _ in range(MAX_ITEMS - len(entries)):
-        hdr += struct.pack("<16sII16s", b"\0" * NAME_LEN, 0, 0, b"\0" * 16)
-
-    assert len(hdr) == HDR_SIZE, "包头 %d != %d" % (len(hdr), HDR_SIZE)
-
-    body = hdr
-    for name, data, _ in items:
-        body += data
+    # ---- ③ 生成与全量包相同的加密 body ----
+    body = ota_pkg_format.build_encrypted_body(
+        items, to_ver, "RV1126B", enc_key_path)
+    body_size = len(body)
 
     # ---- ④ 签名并写出 ----
     with open(out_path, "wb") as f:
@@ -210,13 +177,14 @@ def build(base_uboot, base_boot, base_rootfs,
     total = os.path.getsize(out_path)
     print("  body = %d / 总计 = %d 字节 (%.2f MB)"
           % (body_size, total, total / 1024 / 1024))
+    print("  加密: AES-256-GCM（64KiB 分块），DEK RSA-OAEP-SHA256 包装")
 
     # ---- ⑤ 报告"省了多少"（差分升级的价值证明）----
     full_size = (len(new_uboot_data) + len(new_boot_data)
                  + len(new_rootfs_data))
     print("  ★ 全量需下载 %d 字节 (%.2f MB)，差分只需 %d 字节 → 省 %.1f%%"
           % (full_size, full_size / 1024 / 1024, total,
-             100.0 * (1 - total / (full_size + HDR_SIZE)) if full_size
+             100.0 * (1 - total / (full_size + body_size)) if full_size
              else 0))
 
     return 0
@@ -232,6 +200,14 @@ def main():
     from_ver, to_ver = sys.argv[7], sys.argv[8]
     out_path = sys.argv[9]
     key_path = sys.argv[10] if len(sys.argv) > 10 else None
+    enc_key_path = sys.argv[11] if len(sys.argv) > 11 else None
+    if not enc_key_path:
+        enc_key_path = ota_pkg_format.default_device_pubkey_path(key_path)
+    if not os.path.isfile(enc_key_path):
+        print("错误：找不到设备加密公钥 %s" % enc_key_path, file=sys.stderr)
+        print("      请先运行 sh tools/gen_ota_dev_key.sh，或把公钥路径"
+              "作为第 11 个参数传入", file=sys.stderr)
+        return 1
 
     for p in (base_uboot, base_boot, base_rootfs,
               new_uboot, new_boot, new_rootfs):
@@ -247,7 +223,7 @@ def main():
     try:
         return build(base_uboot, base_boot, base_rootfs,
                      new_uboot, new_boot, new_rootfs,
-                     from_ver, to_ver, out_path, key_path)
+                     from_ver, to_ver, out_path, key_path, enc_key_path)
     except Exception as e:      # noqa: BLE001 - CLI 工具，打印任何错误
         print("错误：%s" % e, file=sys.stderr)
         return 1

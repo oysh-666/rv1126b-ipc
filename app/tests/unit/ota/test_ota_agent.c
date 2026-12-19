@@ -31,7 +31,7 @@
 #include "lib/ota/ota_slot.h"
 #include "lib/ota/ota_state.h"
 #include "lib/ota/ota_pkg.h"
-#include "lib/ota/ota_md5.h"
+#include "tests/unit/ota/ota_test_pkg.h"
 #include "lib/log/cam_log.h"
 
 /* ★ 验证"切槽时必须记录备槽版本"（打破差分自锁）那一步：
@@ -90,115 +90,57 @@ static uint64_t file_size_of(const char *str_path)
 }
 
 /**
- * @brief   造一个合法（但**未签名**）的 OTA 包，写到 OTA_PKG_PATH
+ * @brief   造一个合法的 v2 加密包（但未签名），写到指定路径
  * @param   u32_boot_size    boot 镜像大小
  * @param   u32_rootfs_size  rootfs 镜像大小
  * @return  0 成功；-1 失败
- * @note    独立实现打包（硬编码 208/40），不引用设备端常量 —— 避免"自己验自己"。
- *          格式正确性由 test_ota_pkg 覆盖，这里只关心**编排流程**。
+ * @note    v2 包必须带加密扩展与分块密文；这里复用测试打包辅助器
+ *          （底层走生产打包模块），本测试只关心升级编排。
  */
 static int32_t make_pkg(const char *str_path,
                         uint32_t u32_boot_size, uint32_t u32_rootfs_size)
 {
-    uint8_t  au8_hdr[208];
-    FILE    *pst_file;
-    uint32_t u32_off = 208u;
-    uint32_t u32_cnt = 2u;
-    uint8_t *pu8_buf;
-    uint32_t u32_i;
+    uint8_t         *pu8_boot = NULL;
+    uint8_t         *pu8_rootfs = NULL;
+    ota_test_item_t  ast_items[2];
+    uint32_t         u32_i;
+    int32_t          s32_ret = -1;
 
-    (void)memset(au8_hdr, 0, sizeof(au8_hdr));
-    (void)memcpy(&au8_hdr[0], "RKOTA01\0", 8u);
-    (void)memcpy(&au8_hdr[8], "1.0.1", 5u);
-    (void)memcpy(&au8_hdr[24], "RV1126B", 7u);
-
-    u32_off = 208u + u32_boot_size + u32_rootfs_size;
-    (void)memcpy(&au8_hdr[40], &u32_off, 4u);
-    (void)memcpy(&au8_hdr[44], &u32_cnt, 4u);
-
-    pst_file = fopen(str_path, "wb");
-    if (NULL == pst_file)
+    pu8_boot = (uint8_t *)malloc(u32_boot_size);
+    pu8_rootfs = (uint8_t *)malloc(u32_rootfs_size);
+    if ((NULL == pu8_boot) || (NULL == pu8_rootfs))
     {
-        return -1;
+        goto cleanup;
     }
 
-    /* item0: boot */
+    for (u32_i = 0u; u32_i < u32_boot_size; u32_i++)
     {
-        uint32_t u32_item_off = 208u;
-        uint8_t  au8_md5[16];
-
-        pu8_buf = (uint8_t *)malloc(u32_boot_size);
-        if (NULL == pu8_buf)
-        {
-            (void)fclose(pst_file);
-            return -1;
-        }
-        for (u32_i = 0u; u32_i < u32_boot_size; u32_i++)
-        {
-            pu8_buf[u32_i] = (uint8_t)((u32_i * 3u) & 0xFFu);
-        }
-        ota_md5_buffer(pu8_buf, u32_boot_size, au8_md5);
-        free(pu8_buf);
-
-        (void)memcpy(&au8_hdr[48], "boot", 5u);
-        (void)memcpy(&au8_hdr[48 + 16], &u32_item_off, 4u);
-        (void)memcpy(&au8_hdr[48 + 20], &u32_boot_size, 4u);
-        (void)memcpy(&au8_hdr[48 + 24], au8_md5, 16u);
+        pu8_boot[u32_i] = (uint8_t)((u32_i * 3u) & 0xFFu);
+    }
+    for (u32_i = 0u; u32_i < u32_rootfs_size; u32_i++)
+    {
+        pu8_rootfs[u32_i] = (uint8_t)((u32_i * 5u + 1u) & 0xFFu);
     }
 
-    /* item1: rootfs */
+    ast_items[0].str_name = "boot";
+    ast_items[0].pu8_data = pu8_boot;
+    ast_items[0].u32_size = u32_boot_size;
+    ast_items[0].str_md5_hex = NULL;
+    ast_items[1].str_name = "rootfs";
+    ast_items[1].pu8_data = pu8_rootfs;
+    ast_items[1].u32_size = u32_rootfs_size;
+    ast_items[1].str_md5_hex = NULL;
+
+    if (0 == ota_test_pkg_write(str_path, "1.0.1", "RV1126B",
+                                ast_items, 2u))
     {
-        uint32_t u32_item_off = 208u + u32_boot_size;
-        uint8_t  au8_md5[16];
-
-        pu8_buf = (uint8_t *)malloc(u32_rootfs_size);
-        if (NULL == pu8_buf)
-        {
-            (void)fclose(pst_file);
-            return -1;
-        }
-        for (u32_i = 0u; u32_i < u32_rootfs_size; u32_i++)
-        {
-            pu8_buf[u32_i] = (uint8_t)((u32_i * 5u + 1u) & 0xFFu);
-        }
-        ota_md5_buffer(pu8_buf, u32_rootfs_size, au8_md5);
-        free(pu8_buf);
-
-        (void)memcpy(&au8_hdr[88], "rootfs", 7u);
-        (void)memcpy(&au8_hdr[88 + 16], &u32_item_off, 4u);
-        (void)memcpy(&au8_hdr[88 + 20], &u32_rootfs_size, 4u);
-        (void)memcpy(&au8_hdr[88 + 24], au8_md5, 16u);
+        s32_ret = 0;
     }
 
-    (void)fwrite(au8_hdr, 1u, 208u, pst_file);
-
-    /* boot 数据 */
-    pu8_buf = (uint8_t *)malloc(u32_boot_size);
-    if (NULL != pu8_buf)
-    {
-        for (u32_i = 0u; u32_i < u32_boot_size; u32_i++)
-        {
-            pu8_buf[u32_i] = (uint8_t)((u32_i * 3u) & 0xFFu);
-        }
-        (void)fwrite(pu8_buf, 1u, u32_boot_size, pst_file);
-        free(pu8_buf);
-    }
-
-    /* rootfs 数据 */
-    pu8_buf = (uint8_t *)malloc(u32_rootfs_size);
-    if (NULL != pu8_buf)
-    {
-        for (u32_i = 0u; u32_i < u32_rootfs_size; u32_i++)
-        {
-            pu8_buf[u32_i] = (uint8_t)((u32_i * 5u + 1u) & 0xFFu);
-        }
-        (void)fwrite(pu8_buf, 1u, u32_rootfs_size, pst_file);
-        free(pu8_buf);
-    }
-
-    (void)fclose(pst_file);
-
-    return 0;
+cleanup:
+    free(pu8_boot);
+    free(pu8_rootfs);
+    return s32_ret;
 }
 
 /**

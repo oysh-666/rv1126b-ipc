@@ -37,6 +37,8 @@ server.py —— OTA 差分升级服务端（现场生成差分包）
 用法:
     python3 server.py [port]        # 默认 8000
     OTA_PRIV_KEY=app/lib/ota/keys/ota_private.pem python3 server.py 8100
+    # 设备加密公钥缺失时可用 OTA_DEVICE_PUBKEY 指定；默认在签名私钥同目录
+    # 或 app/lib/ota/keys/ota_device_public.pem 查找。
 """
 
 import http.server
@@ -51,7 +53,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 VERSIONS_DIR = os.path.join(BASE_DIR, "versions")
 LATEST_FILE = os.path.join(BASE_DIR, "latest.txt")
 CACHE_DIR = os.path.join(BASE_DIR, ".cache")   # 差分缓存（同 from 只生成一次）
-FULL_PKG_NAME = "ota_full.bin"                  # 全量包命名
+# 文件名带 enc 后缀：旧的明文包缓存不再被误用（设备端只收 RKOTA02）。
+FULL_PKG_NAME = "ota_full_enc.bin"              # 全量包命名
 
 
 def _find_file(name: str, extra_dirs=()) -> str:
@@ -124,13 +127,42 @@ def _find_priv_key() -> str:
     if env and os.path.isfile(env):
         return os.path.abspath(env)
 
-    for rel in ("keys/ota_private.pem",
-                "../app/lib/ota/keys/ota_private.pem",
+    # ★ 优先仓库当前权威位置 app/lib/ota/keys/；tools/keys/ 是 8 月旧布局，
+    #   其中残留的旧私钥与当前内置公钥不一定配对，误用会让所有包验签失败。
+    for rel in ("../app/lib/ota/keys/ota_private.pem",
+                "keys/ota_private.pem",
                 "../keys/ota_private.pem"):
         c = os.path.join(BASE_DIR, rel)
         if os.path.isfile(c):
             return os.path.abspath(c)
 
+    return None
+
+
+def _find_device_pubkey() -> str:
+    """找设备加密公钥（PEM）。
+
+    优先环境变量，其次签名私钥同目录，再次仓库常见位置。
+    返回 None 时打包脚本会报“找不到设备加密公钥”，不会生成明文包。
+    """
+    env = os.environ.get("OTA_DEVICE_PUBKEY", "")
+    if env and os.path.isfile(env):
+        return os.path.abspath(env)
+
+    cands = []
+    key = _find_priv_key()
+    if key:
+        cands.append(os.path.join(os.path.dirname(key),
+                                  "ota_device_public.pem"))
+    cands.extend([
+        os.path.join(BASE_DIR, "keys", "ota_device_public.pem"),
+        os.path.join(BASE_DIR, "..", "app", "lib", "ota", "keys",
+                     "ota_device_public.pem"),
+        os.path.join(BASE_DIR, "..", "keys", "ota_device_public.pem"),
+    ])
+    for c in cands:
+        if os.path.isfile(c):
+            return os.path.abspath(c)
     return None
 
 
@@ -162,7 +194,7 @@ def build_diff_pkg(from_ver: str, to_ver: str) -> str:
        **必须**有 uboot.img —— 缺则无法生成差分包，抛异常让上层
        转全量（而不是生成一个不含 U-Boot 的包，那会静默停在旧 U-Boot）。
     """
-    cache_f = os.path.join(CACHE_DIR, f"diff_{from_ver}_to_{to_ver}.bin")
+    cache_f = os.path.join(CACHE_DIR, f"diff_enc_{from_ver}_to_{to_ver}.bin")
     if os.path.isfile(cache_f):
         return cache_f
     os.makedirs(CACHE_DIR, exist_ok=True)
@@ -198,8 +230,16 @@ def build_diff_pkg(from_ver: str, to_ver: str) -> str:
         #   但必须把"这个包设备端会拒收"说清楚，否则刷机时只剩困惑。
         sys.stderr.write(
             "[ota-server] ⚠️ 未找到 OTA 私钥（可设 OTA_PRIV_KEY 环境变量）\n"
-            "             生成的差分包【未签名】，设备端会拒绝！\n"
-            "             仅供开发期验证编排逻辑。\n")
+              "             生成的差分包【未签名】，设备端会拒绝！\n"
+              "             仅供开发期验证编排逻辑。\n")
+
+    enc_key = _find_device_pubkey()
+    if enc_key:
+        cmd.append(enc_key)
+    else:
+        sys.stderr.write(
+            "[ota-server] ⚠️ 未找到设备加密公钥（可设 OTA_DEVICE_PUBKEY）\n"
+            "             请运行 app/tools/gen_ota_dev_key.sh\n")
 
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
@@ -342,6 +382,15 @@ class OtaHandler(http.server.BaseHTTPRequestHandler):
                         f"[ota-server] ⚠️ 未找到 OTA 私钥，版本 {ver} 的"
                         f"全量包【未签名】，设备端会拒绝！\n")
                     cmd += ["--no-sign"]
+
+                enc_key = _find_device_pubkey()
+                if enc_key:
+                    cmd += ["--enc-key", enc_key]
+                else:
+                    sys.stderr.write(
+                        "[ota-server] ⚠️ 未找到设备加密公钥"
+                        "（可设 OTA_DEVICE_PUBKEY）\n"
+                        "             请运行 app/tools/gen_ota_dev_key.sh\n")
 
                 r = subprocess.run(cmd, capture_output=True, text=True)
                 if r.returncode != 0:

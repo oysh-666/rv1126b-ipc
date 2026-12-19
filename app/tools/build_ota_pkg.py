@@ -1,30 +1,41 @@
 #!/usr/bin/env python3
-"""
-build_ota_pkg.py —— 生成 OTA 升级包（含 RSA 签名）
+"""build_ota_pkg.py —— 生成 OTA 升级包（AES-256-GCM 加密 + RSA 签名）
 
 包格式（与设备端 app/lib/ota/ota_pkg.h 严格对应）：
     ┌──────────────────────────────────────┐ 0
     │ 包头 208 字节                          │
-    │   magic[8]    "RKOTA01\\0"             │
+    │   magic[8]    "RKOTA02\0"             │
     │   version[16]                         │
     │   hw_type[16]                         │
-    │   pkg_size    u32（不含签名区）         │
+    │   pkg_size    u32（body 长度，不含签名）│
     │   item_count  u32                     │
     │   items[4] × 40                       │
-    │     name[16] / offset u32 / size u32  │
-    │     md5[16]                           │
+    │     name[16] / offset(密文) / size(明文)│
+    │     md5[16]（明文镜像 MD5）             │
     ├──────────────────────────────────────┤ 208
-    │ 子镜像数据（uboot.img / boot.img /     │
-    │            rootfs.img，按 items 顺序） │
+    │ 加密扩展 532 字节                      │
+    │   alg / chunk_size / salt / wrapped   │
+    ├──────────────────────────────────────┤
+    │ 分块密文（64KiB/块，ciphertext+tag）   │
     ├──────────────────────────────────────┤ body 结束
     │ sig_size u32 (= 256)                  │
     │ signature 256 字节（RSA-2048 SHA256）  │
     └──────────────────────────────────────┘
 
-★★ 签名覆盖"包头 + 全部镜像数据"（即 body），**不只是镜像**。
-   为什么：包头里有各镜像的 MD5。若只签镜像，攻击者可以改包头里的 MD5
-   让它匹配篡改后的数据 —— MD5 校验就形同虚设。
+★★ 加密：每包随机 256-bit DEK，用设备 RSA 公钥做 OAEP-SHA256 包装；
+   每个镜像按 64KiB 分块做 AES-256-GCM。nonce/AAD 与设备端 ota_pkg.c
+   逐项一致。设备端必须先验签、再解密。
+
+★★ 签名覆盖"包头 + 加密扩展 + 全部密文"（整个 body），**不只是密文**。
+   为什么：包头里有各镜像的 MD5。若只签密文，攻击者可以改包头里的
+   MD5 去匹配篡改后的数据 —— 校验层就会被误导。
    设备端 ota_verify.c 也是按这个范围验的，两侧必须一致。
+
+★★ 设备解密密钥（开发阶段文件方案）：
+   · 设备公钥由 `sh tools/gen_ota_dev_key.sh` 生成，默认放在发布签名
+     私钥同目录（ota_device_public.pem）；
+   · 私钥文件不进 git，需要部署到设备 /userdata/ota/device_private.pem；
+   · 正式产品应把私钥迁到 OTP/TEE/安全存储，开发阶段不要复用发布签名私钥。
 
 ★★ 三个子镜像，其中 U-Boot 是**可选**的：
 
@@ -46,20 +57,25 @@ build_ota_pkg.py —— 生成 OTA 升级包（含 RSA 签名）
 
 用法:
     # 带 U-Boot（推荐）
-    python3 build_ota_pkg.py --out pkg.bin \\
-        --uboot out/Image/uboot.img \\
-        --boot  out/Image/boot.img \\
-        --rootfs out/Image/rootfs.img \\
-        --version 1.0.2 --hw RV1126B \\
-        --key app/lib/ota/keys/ota_private.pem
+    python3 build_ota_pkg.py --out pkg.bin \
+        --uboot out/Image/uboot.img \
+        --boot  out/Image/boot.img \
+        --rootfs out/Image/rootfs.img \
+        --version 1.0.2 --hw RV1126B \
+        --key app/lib/ota/keys/ota_private.pem \
+        --enc-key app/lib/ota/keys/ota_device_public.pem
 
     # 不带 U-Boot（纯应用升级，设备端会跳过 uboot 阶段）
-    python3 build_ota_pkg.py --out pkg.bin \\
-        --boot b.img --rootfs r.img --version 1.0.2 --hw RV1126B \\
+    python3 build_ota_pkg.py --out pkg.bin \
+        --boot b.img --rootfs r.img --version 1.0.2 --hw RV1126B \
         --key app/lib/ota/keys/ota_private.pem
 
+    # 不传 --enc-key 时，默认使用发布签名私钥同目录的
+    # ota_device_public.pem。
+
     # 不签名（仅开发调试；设备端会报"未签名"而拒绝）
-    python3 build_ota_pkg.py --out pkg.bin --boot b.img --rootfs r.img --no-sign
+    python3 build_ota_pkg.py --out pkg.bin --boot b.img --rootfs r.img \
+        --no-sign
 """
 
 import argparse
@@ -68,109 +84,37 @@ import os
 import struct
 import sys
 
-MAGIC = b'RKOTA01\0'
-HDR_SIZE = 208
-ITEM_SIZE = 40
-NAME_LEN = 16
-MAX_ITEMS = 4
+import ota_pkg_format
 
 
-def build_pkg(items, version, hw_type, out_path, priv_key, no_sign):
-    """
+def build_pkg(items, version, hw_type, out_path, priv_key, no_sign,
+              enc_key_path):
+    """生成加密包 body 并处理签名。
+
     items: [(name, data_bytes), ...]
     """
-    if not items:
-        raise ValueError('至少需要一个子镜像')
-    if len(items) > MAX_ITEMS:
-        raise ValueError('子镜像最多 %d 个' % MAX_ITEMS)
+    body = ota_pkg_format.build_encrypted_body(
+        [(name, data, None) for name, data in items],
+        version, hw_type, enc_key_path)
+    body_size = len(body)
 
-    # ---- 布局：先算各镜像在包内的偏移 ----
-    offset = HDR_SIZE
-    entries = []
-    for name, data in items:
-        entries.append({
-            'name': name,
-            'offset': offset,
-            'size': len(data),
-            'md5': hashlib.md5(data).digest(),
-        })
-        offset += len(data)
-
-    body_size = offset      # body = 包头 + 全部镜像数据
-
-    # ---- 打包头 ----
-    # ★ 格式串 "<8s16s16sII" = magic + version + hw_type + pkg_size + item_count
-    #   → 8+16+16+4+4 = 48 字节，与设备端 ota_pkg_header_t 的前 48 字节一致。
-    ver = version.encode()[:15]
-    hw = hw_type.encode()[:15]
-
-    hdr = struct.pack('<8s16s16sII',
-                      MAGIC,
-                      ver + b'\0' * (16 - len(ver)),
-                      hw + b'\0' * (16 - len(hw)),
-                      body_size,
-                      len(entries))
-
-    for e in entries:
-        name = e['name'].encode()[:NAME_LEN]
-        # ★ 名字是定长 16 字节，不足补 0
-        #   ⚠️ 必须用 "<16sII16s" 而不是把 md5 塞进 format ——
-        #      struct 会在 16s 之后**不加 padding**（因为用了 '<' 前缀），
-        #      所以 16 + 4 + 4 + 16 = 40，与设备端 packed 结构完全一致。
-        hdr += struct.pack('<16sII16s',
-                           name + b'\0' * (NAME_LEN - len(name)),
-                           e['offset'],
-                           e['size'],
-                           e['md5'])
-
-    # ★★ 补零到固定的 MAX_ITEMS 个条目 —— 包头必须是【定长】208 字节。
-    #
-    #   为什么不能只写"实际条目数 × 40"：
-    #   设备端的 ota_pkg_header_t 里 ast_items 是定长数组
-    #   （4 × 40 = 160 字节），整个结构固定 208。
-    #   若打包侧只写 2 个条目（48 + 80 = 128），
-    #   设备端读 208 字节会**多读 80 字节的镜像数据**当条目，
-    #   后面所有 offset/size 判断都基于错位的数据。
-    #   （这个错我在写脚本时就犯了，靠下面那句 assert 当场抓住。）
-    for _ in range(MAX_ITEMS - len(entries)):
-        hdr += struct.pack('<16sII16s', b'\0' * NAME_LEN, 0, 0, b'\0' * 16)
-
-    assert len(hdr) == HDR_SIZE, \
-        '包头长度 %d != %d（与设备端不一致！）' % (len(hdr), HDR_SIZE)
-
-    # ---- 写文件（先写 body，再决定是否追加签名）----
     with open(out_path, 'wb') as f:
-        f.write(hdr)
-        for _, data in items:
-            f.write(data)
+        f.write(body)
+
+    print('  加密: AES-256-GCM（64KiB 分块），DEK RSA-OAEP-SHA256 包装')
 
     if no_sign:
         print('  ⚠️ 未签名（设备端会以"格式错误"拒绝，仅开发调试用）')
         return body_size
 
-    # ---- 签名 ----
-    # ★★ 用 `openssl` 命令行而不是 Python 的 cryptography 库。
-    #
-    #   两个原因：
-    #   ① 环境里的 cryptography 是 2.8（2019 年），
-    #      `load_pem_private_key()` 需要显式传 backend 参数，
-    #      新老版本 API 不一致 —— 为了兼容要写一堆版本判断。
-    #   ② openssl CLI 是构建设备端固件的必需工具（生成密钥对就用它），
-    #      所以**一定存在**，不引入额外 Python 依赖。
-    #
-    #   ★ 但必须让 openssl 对"body"（不是整个文件）签名 ——
-    #     做法：先把 body 写到临时文件，对临时文件签名。
+    # 签名仍使用 openssl CLI：它是打包机的必需依赖，也避免宿主 Python
+    # cryptography 版本差异影响签名接口。
     import subprocess
     import tempfile
-
-    with open(out_path, 'rb') as f:
-        body = f.read()
-    assert len(body) == body_size, 'body 长度不符'
 
     with tempfile.NamedTemporaryFile(delete=False) as tf:
         tf.write(body)
         body_tmp = tf.name
-
     sig_tmp = body_tmp + '.sig'
 
     try:
@@ -178,7 +122,6 @@ def build_pkg(items, version, hw_type, out_path, priv_key, no_sign):
             ['openssl', 'dgst', '-sha256', '-sign', priv_key,
              '-out', sig_tmp, body_tmp],
             check=True, stderr=subprocess.PIPE)
-
         with open(sig_tmp, 'rb') as f:
             sig = f.read()
     finally:
@@ -191,7 +134,6 @@ def build_pkg(items, version, hw_type, out_path, priv_key, no_sign):
     if len(sig) != 256:
         raise ValueError('签名长度 %d != 256（密钥不是 RSA-2048？）' % len(sig))
 
-    # 追加 [sig_size u32 小端][signature]
     with open(out_path, 'ab') as f:
         f.write(struct.pack('<I', len(sig)))
         f.write(sig)
@@ -245,10 +187,22 @@ def main():
     ap.add_argument('--rootfs', help='rootfs.img 路径')
     ap.add_argument('--version', default='1.0.0', help='版本号字符串')
     ap.add_argument('--hw', default='RV1126B', help='硬件型号（设备端会校验）')
-    ap.add_argument('--key', default=None, help='RSA 私钥（PEM）')
+    ap.add_argument('--key', default=None, help='RSA 签名私钥（PEM）')
+    ap.add_argument('--enc-key', default=None,
+                    help='设备加密公钥（PEM/DER）；默认取签名私钥同目录的 '
+                         'ota_device_public.pem')
     ap.add_argument('--no-sign', action='store_true',
                     help='不签名（仅开发调试）')
     args = ap.parse_args()
+
+    enc_key = args.enc_key
+    if not enc_key:
+        enc_key = ota_pkg_format.default_device_pubkey_path(args.key)
+    if not os.path.isfile(enc_key):
+        print('错误：找不到设备加密公钥 %s' % enc_key, file=sys.stderr)
+        print('      请先运行 sh tools/gen_ota_dev_key.sh，或传入 --enc-key',
+              file=sys.stderr)
+        return 1
 
     # ★ 先检查"是不是用了过期的源镜像"（见函数注释里的事故描述）
     warn_if_stale([x for x in (args.uboot, args.boot, args.rootfs) if x], args.out)
@@ -278,7 +232,7 @@ def main():
               % (name, len(data), hashlib.md5(data).hexdigest()[:16]))
 
     body_size = build_pkg(items, args.version, args.hw, args.out,
-                          args.key, args.no_sign)
+                          args.key, args.no_sign, enc_key)
 
     total = os.path.getsize(args.out)
     print('  body   = %d 字节' % body_size)
