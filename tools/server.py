@@ -344,7 +344,14 @@ class OtaHandler(http.server.BaseHTTPRequestHandler):
 
         # 3. 全量包（回落用）
         if path == "/ota/full" or path.startswith("/ota/full/"):
-            ver = query.get("ver", "") or path.rsplit("/", 1)[-1].replace(".bin", "")
+            # 设备端 ota_server_full_url() 请求的是 /ota/full（不带 ?ver=）。
+            # 只有 /ota/full 默认取 latest；路径式 /ota/full/<ver>.bin 仍按路径解析。
+            ver = query.get("ver", "")
+            if not ver:
+                if path == "/ota/full":
+                    ver = latest
+                else:
+                    ver = path.rsplit("/", 1)[-1].replace(".bin", "")
             if not has_version(ver):
                 self._send_text(404, f"version {ver} not in library")
                 return
