@@ -46,27 +46,27 @@
 
 ```mermaid
 flowchart TB
-    subgraph proc["进程模型"]
-        mgr["cam_mgr<br/>看护 / 心跳 / 启动确认"]
-        media["media_main<br/>采集 · 编码 · RTSP · 录像 · WebRTC · 音频"]
-        ota["ota_main<br/>A/B OTA"]
+    subgraph proc [进程模型]
+        mgr["cam_mgr - 看护 / 心跳 / 启动确认"]
+        media["media_main - 采集 / 编码 / RTSP / 录像 / WebRTC / 音频"]
+        ota["ota_main - A/B OTA"]
         slots["A/B 分区"]
-        mgr -->|"fork/exec + 心跳"| media
-        mgr -->|"fork/exec + 心跳"| ota
-        ota -->|"写备槽 / 切槽"| slots
+        mgr -->|fork/exec + 心跳| media
+        mgr -->|fork/exec + 心跳| ota
+        ota -->|写备槽 / 切槽| slots
     end
 
-    subgraph flow["媒体数据流"]
-        cam["摄像头"] --> v4l2["V4L2 采集"] --> isp["RKAIQ ISP"] --> enc["MPP 硬编码<br/>H.264 / H.265"] --> fan["帧分发"]
-        fan --> rtsp["RTSP（实时 / 回放）"]
+    subgraph flow [媒体数据流]
+        cam["摄像头"] --> v4l2["V4L2 采集"] --> isp["RKAIQ ISP"] --> enc["MPP 硬编码 H.264 / H.265"] --> fan["帧分发"]
+        fan --> rtsp["RTSP (实时 / 回放)"]
         fan --> rec["录像 fMP4"]
         fan --> wrtc["GStreamer webrtcbin"]
-        mic["麦克风"] --> dsp["AEC → NS"] --> opus["Opus"] --> wrtc
+        mic["麦克风"] --> dsp["AEC -> NS"] --> opus["Opus"] --> wrtc
         wrtc --> speaker["扬声器"]
     end
 
-    browser["浏览器 / RTSP 播放器"] <-->|"RTSP / WebRTC"| rtsp
-    browser <-->|"WebRTC"| wrtc
+    browser["浏览器 / RTSP 播放器"] <-->|RTSP / WebRTC| rtsp
+    browser <-->|WebRTC| wrtc
 ```
 
 三个进程的职责边界：
