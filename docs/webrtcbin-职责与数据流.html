@@ -1,0 +1,1020 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>rv1126b-ipc · WebRTC 线程模型与数据流</title>
+<style>
+  :root{
+    --bg:#0d1117; --card:#161b22; --card2:#1c232c; --line:#2a323d;
+    --tx:#d6dee7; --dim:#8b98a5; --bright:#fff; --warn:#fbbf24;
+
+    --sig:#2dd4bf;   /* 信令线程 */
+    --main:#4ade80;  /* GMainLoop */
+    --strm:#fb923c;  /* GStreamer streaming */
+    --pace:#a78bfa;  /* pacer task */
+    --feed:#f472b6;  /* 喂帧线程 */
+    --dog:#fbbf24;   /* 看门狗 */
+    --enc:#60a5fa;   /* 编码 */
+    --net:#94a3b8;   /* 网络/远端 */
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0;background:var(--bg);color:var(--tx);font-size:15px;line-height:1.65;
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  .mono,code{font-family:"SF Mono","Cascadia Code",Consolas,monospace;font-size:.88em}
+  .wrap{max-width:1360px;margin:0 auto;padding:26px 18px 70px}
+
+  header{border-bottom:1px solid var(--line);padding-bottom:18px;margin-bottom:30px}
+  h1{font-size:24px;margin:0 0 6px;color:var(--bright);letter-spacing:-.02em}
+  .sub{color:var(--dim);font-size:14px;margin:0}
+  h2{font-size:19px;margin:0 0 4px;color:var(--bright);display:flex;align-items:center;gap:10px}
+  h2 .n{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;
+    border-radius:7px;background:rgba(74,158,255,.14);color:#4a9eff;font-size:14px;font-weight:700;flex:0 0 auto}
+  section{margin-bottom:46px}
+  .desc{color:var(--dim);font-size:14px;margin:0 0 16px;max-width:1000px}
+
+  /* ---------- 线程卡片 ---------- */
+  .threads{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px}
+  .tc{background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden;
+      border-top:3px solid var(--c)}
+  .tc-h{padding:11px 14px 8px;display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+  .tc-name{font-weight:700;font-size:14.5px;color:var(--c)}
+  .tc-cnt{font-size:11px;color:var(--dim);background:rgba(255,255,255,.06);
+    padding:1px 7px;border-radius:10px;white-space:nowrap}
+  .tc-b{padding:0 14px 12px;font-size:13px}
+  .tc-fn{font-family:"SF Mono",Consolas,monospace;font-size:11.8px;color:var(--bright);
+    word-break:break-all;margin-bottom:6px}
+  .tc-fn .ln{color:var(--dim)}
+  .tc-t{color:var(--dim);font-size:12.5px;line-height:1.55}
+  .tc-t b{color:var(--tx)}
+
+  /* ---------- 时序查看器 ---------- */
+  .viewer{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+  .bar{display:flex;align-items:center;gap:10px;padding:12px 16px;background:var(--card2);
+       border-bottom:1px solid var(--line);flex-wrap:wrap}
+  .cnt{font-size:13px;color:var(--dim);font-weight:600;min-width:104px}
+  .cnt b{color:var(--main);font-size:15px}
+  .btn{appearance:none;border:1px solid var(--line);background:#232c37;color:var(--tx);
+    font-size:13px;font-weight:600;padding:6px 14px;border-radius:7px;cursor:pointer;
+    font-family:inherit;transition:background .13s,border-color .13s}
+  .btn:hover:not(:disabled){background:#2c3846;border-color:#3d4c5e}
+  .btn:disabled{opacity:.32;cursor:not-allowed}
+  .btn.pri{background:rgba(74,222,128,.14);border-color:rgba(74,222,128,.45);color:var(--main)}
+  .btn.pri:hover:not(:disabled){background:rgba(74,222,128,.22)}
+  .phases{margin-left:auto;display:flex;gap:5px;flex-wrap:wrap}
+  .ph{border:1px solid var(--line);background:#232c37;color:var(--dim);font-size:11.5px;
+      font-weight:700;padding:4px 10px;border-radius:6px;cursor:pointer;font-family:inherit}
+  .ph:hover{color:var(--tx);border-color:#3d4c5e}
+  .ph.on{background:#2c3846;color:var(--bright);border-color:#4a5d70}
+
+  .svgbox{overflow:auto;background:#0a0e13;max-height:560px}
+  .svgbox svg{display:block;width:100%;height:auto}
+
+  .detail{border-top:1px solid var(--line);padding:16px 18px 18px;background:var(--card2)}
+  .d-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px}
+  .d-title{font-size:16px;font-weight:700;color:var(--bright)}
+  .chip{font-size:11.5px;font-weight:700;padding:2px 9px;border-radius:20px;
+    background:rgba(255,255,255,.07);color:var(--dim);white-space:nowrap}
+  .chip.thread{background:color-mix(in srgb,var(--c) 18%,transparent);color:var(--c);
+    border:1px solid color-mix(in srgb,var(--c) 40%,transparent)}
+  .d-desc{font-size:13.5px;color:var(--tx);margin:0 0 12px}
+  .d-desc b{color:var(--bright)}
+  .d-fn{font-family:"SF Mono",Consolas,monospace;font-size:12.5px;color:var(--main);
+    background:#0a0e13;border:1px solid var(--line);border-radius:6px;
+    padding:6px 10px;display:inline-block;margin-bottom:10px;word-break:break-all}
+  pre{margin:0;background:#0a0e13;border:1px solid var(--line);border-radius:8px;
+    padding:12px 14px;overflow-x:auto;font-family:"SF Mono",Consolas,monospace;
+    font-size:12.2px;line-height:1.6;color:#c3d0dd;tab-size:4}
+  pre .c{color:#5b6b7c;font-style:italic}
+  pre .k{color:#c792ea} pre .s{color:#9fd88f} pre .f{color:#82aaff} pre .nm{color:#f0936b}
+
+  /* ---------- 媒体路径 ---------- */
+  .path{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 16px 14px;overflow-x:auto}
+  .chain{display:flex;align-items:stretch;gap:0;min-width:920px}
+  .el{flex:1 1 0;min-width:112px;background:var(--card2);border:1px solid var(--line);
+      border-radius:8px;padding:9px 8px;text-align:center;position:relative}
+  .el .nm2{font-family:"SF Mono",Consolas,monospace;font-size:11.8px;color:var(--bright);
+    font-weight:600;word-break:break-all;line-height:1.35}
+  .el .ft{font-size:11px;color:var(--dim);margin-top:4px;line-height:1.4}
+  .el .own{height:3px;border-radius:2px;margin-top:7px;background:var(--c)}
+  .el.ours{border-color:rgba(167,139,250,.45)}
+  .el.ext{opacity:.82}
+  .link{flex:0 0 22px;display:flex;align-items:center;justify-content:center;color:#4a5a6b;
+    font-size:15px;padding-bottom:18px}
+  .probe{position:absolute;top:-9px;left:50%;transform:translateX(-50%);
+    font-size:10px;font-weight:700;padding:1px 6px;border-radius:8px;
+    background:#1f2a36;border:1px solid #3d4c5e;color:#9fb4c7;white-space:nowrap}
+  .probe.p1{color:#fb923c;border-color:rgba(251,146,60,.5);background:rgba(251,146,60,.12)}
+  .probe.p2{color:#2dd4bf;border-color:rgba(45,212,191,.5);background:rgba(45,212,191,.12)}
+
+  .legend{margin-top:14px;display:flex;gap:8px 20px;flex-wrap:wrap;font-size:12.5px;color:var(--dim)}
+  .lg{display:flex;align-items:center;gap:7px}
+  .sw{width:14px;height:4px;border-radius:2px}
+
+  /* ---------- GCC 闭环 ---------- */
+  .loop{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px}
+  .loop-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px;
+    padding-bottom:12px;border-bottom:1px dashed rgba(255,255,255,.06)}
+  .loop-row:last-child{margin-bottom:0;padding-bottom:0;border-bottom:none}
+  .loop-n{width:24px;height:24px;border-radius:6px;display:flex;align-items:center;
+    justify-content:center;font-size:12px;font-weight:700;flex:0 0 auto;
+    background:rgba(255,255,255,.07);color:var(--dim)}
+  .loop-f{font-family:"SF Mono",Consolas,monospace;font-size:12.2px;color:var(--bright)}
+  .loop-t{font-size:13px;color:var(--dim);flex:1 1 260px;min-width:200px}
+  .loop-t b{color:var(--tx)}
+
+  /* ---------- 结论 ---------- */
+  .notes{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 22px}
+  .notes h3{font-size:14px;color:var(--bright);margin:0 0 10px}
+  .notes h3:not(:first-child){margin-top:18px}
+  .notes ul{margin:0;padding-left:20px;font-size:13.5px}
+  .notes li{margin-bottom:7px}
+  .notes li b{color:var(--bright)}
+  .notes li .d{color:var(--dim)}
+  .callout{border-left:3px solid var(--warn);background:rgba(251,191,36,.06);
+    padding:11px 15px;border-radius:0 7px 7px 0;font-size:13.5px;margin-top:16px}
+
+  @media (max-width:760px){
+    .wrap{padding:16px 11px 60px}
+    h1{font-size:19px}
+    .threads{grid-template-columns:1fr}
+    .loop-t{flex-basis:100%}
+    pre{font-size:11.3px}
+    /* 时序图在窄屏下允许横向拖动，避免被压到不可读 */
+    .svgbox svg{min-width:900px}
+    .svgbox{max-height:440px}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <h1>rv1126b-ipc · WebRTC 线程模型与数据流</h1>
+    <p class="sub">
+      全部落到 <code>app/lib/net/wrtc/</code> 的真实文件与函数上：谁在哪个线程执行、
+      跨线程在哪里交接、<code>GMainLoop</code> 为什么是心脏。
+    </p>
+  </header>
+
+  <!-- ============ 1. 线程全景 ============ -->
+  <section>
+    <h2><span class="n">1</span>项目实际线程全景</h2>
+    <p class="desc">
+      整个 WebRTC 子系统一共 <b>8 类线程</b>（其中 3 类由 GStreamer 内部创建）。
+      每张卡片标出了入口函数与所在文件行号 —— 排查时直接按图跳文件。
+    </p>
+    <div class="threads" id="threads"></div>
+  </section>
+
+  <!-- ============ 2. 交互式时序 ============ -->
+  <section>
+    <h2><span class="n">2</span>一次 WS offer 的跨线程时序</h2>
+    <p class="desc">
+      左侧竖排为步骤，横向 6 条泳道对应 6 个线程。箭头表示跨线程交接。
+      <b>虚线箭头</b> = 发出后当前线程<b>阻塞等待</b>，靠条件变量被唤醒。
+      点击「上一步 / 下一步」或左侧步骤圆点切换。
+    </p>
+
+    <div class="viewer">
+      <div class="bar">
+        <span class="cnt">步骤 <b id="ci">1</b> / <span id="ct">0</span></span>
+        <button class="btn" id="bp">‹ 上一步</button>
+        <button class="btn pri" id="bn">下一步 ›</button>
+        <button class="btn" id="br">重置</button>
+        <div class="phases" id="phases"></div>
+      </div>
+
+      <div class="svgbox" id="svgbox"></div>
+
+      <div class="detail">
+        <div class="d-head">
+          <span class="d-title" id="dt">—</span>
+          <span class="chip thread" id="dth" style="--c:#4ade80">—</span>
+          <span class="chip" id="df">—</span>
+        </div>
+        <p class="d-desc" id="dd">—</p>
+        <div class="d-fn" id="dfn" style="display:none"></div>
+        <pre id="dcode" style="display:none"></pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 3. 稳态媒体路径 ============ -->
+  <section>
+    <h2><span class="n">3</span>稳态：媒体数据在哪些线程间流动</h2>
+    <p class="desc">
+      会话建立后，<b>每一帧都在 3 个线程间交接两次</b>。这是本项目 pacing 能生效的结构基础。
+      底部色条表示该环节由哪个线程驱动。
+    </p>
+    <div class="path">
+      <div class="chain">
+        <div class="el" style="--c:#f472b6">
+          <div class="nm2">stream_queue</div>
+          <div class="ft">编码帧队列<br>与 RTSP 共用</div>
+          <div class="own"></div>
+        </div>
+        <div class="link">→</div>
+        <div class="el" style="--c:#f472b6">
+          <div class="nm2">appsrc</div>
+          <div class="ft">push_buffer()<br>200ms 超时取帧</div>
+          <div class="own"></div>
+        </div>
+        <div class="link">→</div>
+        <div class="el ext" style="--c:#fb923c">
+          <div class="nm2">rtph264pay</div>
+          <div class="ft">打包 MTU 1320<br>大帧走 push_list</div>
+          <div class="own"></div>
+        </div>
+        <div class="link">→</div>
+        <div class="el ext" style="--c:#fb923c">
+          <div class="probe p1">探针①</div>
+          <div class="nm2">capsfilter</div>
+          <div class="ft">注入 extmap-N<br>给 TWCC</div>
+          <div class="own"></div>
+        </div>
+        <div class="link">→</div>
+        <div class="el ours" style="--c:#a78bfa">
+          <div class="nm2">wrtcpacer</div>
+          <div class="ft">入队（streaming）<br>出队（pacer task）</div>
+          <div class="own"></div>
+        </div>
+        <div class="link">→</div>
+        <div class="el ext" style="--c:#fb923c">
+          <div class="probe p2">探针②</div>
+          <div class="nm2">webrtcbin</div>
+          <div class="ft">sink_1<br>FEC/RTX/SRTP/ICE</div>
+          <div class="own"></div>
+        </div>
+        <div class="link">→</div>
+        <div class="el ext" style="--c:#94a3b8">
+          <div class="nm2">远端 Chrome</div>
+          <div class="ft">不在本代码库</div>
+          <div class="own"></div>
+        </div>
+      </div>
+
+      <div class="legend">
+        <span class="lg"><span class="sw" style="background:#f472b6"></span>喂帧线程</span>
+        <span class="lg"><span class="sw" style="background:#fb923c"></span>GStreamer streaming 线程</span>
+        <span class="lg"><span class="sw" style="background:#a78bfa"></span>pacer task 线程（自研元素）</span>
+        <span class="lg"><span class="sw" style="background:#94a3b8"></span>网络 / 远端</span>
+        <span class="lg"><span class="probe p1" style="position:static;transform:none">探针①</span>
+          <span><code>wrtc_video_on_rtp_out_buffer</code>（BUFFER|BUFFER_LIST）</span></span>
+        <span class="lg"><span class="probe p2" style="position:static;transform:none">探针②</span>
+          <span><code>wrtc_video_on_twcc_event</code>（EVENT_UPSTREAM）</span></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 4. GCC 闭环 ============ -->
+  <section>
+    <h2><span class="n">4</span>GCC 闭环：控制信号如何跨 3 个线程回到 pacer</h2>
+    <p class="desc">
+      这是本项目自研的部分 —— webrtcbin 不做拥塞控制。闭环全程<b>没有一次主动轮询</b>，
+      全靠 TWCC 事件驱动。
+    </p>
+    <div class="loop">
+      <div class="loop-row">
+        <span class="loop-n" style="color:#4ade80">1</span>
+        <span class="loop-f">rtpsession（webrtcbin 内部）</span>
+        <span class="loop-t">解析浏览器回的 transport-cc，构造 <b>RTPTWCCPackets</b> 事件，
+          向<b>上游</b>推出。含每包 seqnum / local-ts / remote-ts / size / lost。</span>
+        <span class="chip thread" style="--c:#4ade80">GMainLoop / 内部线程</span>
+      </div>
+      <div class="loop-row">
+        <span class="loop-n" style="color:#fb923c">2</span>
+        <span class="loop-f">wrtc_video_on_twcc_event()</span>
+        <span class="loop-t"><b>wrtc_bridge.c:888</b>。挂在 <code>pay.src</code> 的 EVENT_UPSTREAM 探针接住，
+          逐包 <code>gcc_parse_one_packet()</code> → <code>owd_diag_update()</code>。</span>
+        <span class="chip thread" style="--c:#fb923c">streaming 线程</span>
+      </div>
+      <div class="loop-row">
+        <span class="loop-n" style="color:#a78bfa">3</span>
+        <span class="loop-f">wrtc_gcc_on_packets()</span>
+        <span class="loop-t"><b>wrtc_gcc.c</b>。分组 → 趋势线 → 过载检测 → AIMD，产出新估计值。
+          <code>wrtc_gcc.c</code> 是 <code>rtpgccbwe</code> 的 C 移植。</span>
+        <span class="chip thread" style="--c:#fb923c">streaming 线程</span>
+      </div>
+      <div class="loop-row">
+        <span class="loop-n" style="color:#fbbf24">4</span>
+        <span class="loop-f">wrtc_gcc_apply_bitrate()</span>
+        <span class="loop-t"><b>wrtc_bridge.c:1048</b>。分两路下发生效：<br>
+          ① <code>g_object_set(pacer, "bitrate", est × 1.1)</code><br>
+          ② <code>pfn_set_encode_bps(est × 80%)</code>，硬钳到 nominal</span>
+        <span class="chip thread" style="--c:#fb923c">streaming 线程</span>
+      </div>
+      <div class="loop-row">
+        <span class="loop-n" style="color:#a78bfa">5</span>
+        <span class="loop-f">pacer task 收到新 bitrate</span>
+        <span class="loop-t">属性写入后，pacer 的 task 线程下一轮 DrainQueue 就用新速率 ——
+          <b>无锁跨线程</b>，靠 <code>st_lock</code> 保护一次读写。</span>
+        <span class="chip thread" style="--c:#a78bfa">pacer task 线程</span>
+      </div>
+      <div class="loop-row">
+        <span class="loop-n" style="color:#60a5fa">6</span>
+        <span class="loop-f">编码器码率改变</span>
+        <span class="loop-t">回调落到 <code>enc_worker</code>，下一次 encode 生效。
+          <b>这是唯一真正减少产出的环节</b> —— pacer 只是摊开，编码器才降总量。</span>
+        <span class="chip thread" style="--c:#60a5fa">编码线程</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 5. 结论 ============ -->
+  <section>
+    <h2><span class="n">5</span>三条必须记住的结论</h2>
+    <div class="notes">
+      <h3>① GMainLoop 线程是心脏</h3>
+      <ul>
+        <li><b>所有 <code>GstPromise</code> 回调都在这里派发</b>
+          <span class="d">—— <code>wrtc_gst_promise_done_cb</code>、<code>wrtc_gst_answer_created_cb</code>。
+          这就是为什么主循环必须用<b>全局默认 context</b>：私有的 context 上没人跑循环，promise 永远等不到。</span></li>
+        <li><b>信令线程 (WS/HTTP) 只负责「发信号 + 阻塞等」</b>
+          <span class="d">—— <code>emit_and_wait()</code> 里 <code>g_signal_emit_by_name</code> 之后立刻
+          <code>wrtc_wait_finish()</code> 睡在条件变量上，被 GMainLoop 线程唤醒。</span></li>
+        <li><b>webrtcbin 的信号回调也在这里或它的内部线程上</b>
+          <span class="d">—— <code>notify::ice-gathering-state</code>、<code>on-ice-candidate</code>、
+          <code>notify::connection-state</code>、<code>pad-added</code>。所以这些回调里不能做耗时操作。</span></li>
+      </ul>
+
+      <h3>② 线程数量的真实分布</h3>
+      <ul>
+        <li><b>全局固定线程</b>：GMainLoop ×1、看门狗 ×1、HTTP accept ×1、WS ×1</li>
+        <li><b>每会话线程</b>：喂帧线程 ×1（<code>wrtc_routes.c:1182</code> 创建）</li>
+        <li><b>每连接线程</b>：HTTP <code>conn_thread</code>（detached，每个 HTTP 连接一个）</li>
+        <li><b>GStreamer 内部</b>：pacer task（每个 pacer 元素一个）、streaming 线程、
+          rtpsession 内部线程</li>
+      </ul>
+
+      <h3>③ 三次「下一步在哪里」的答案</h3>
+      <ul>
+        <li><b>answer 发出去之后没有「下一步处理」</b>
+          <span class="d">—— <code>wrtc_ws.c:468</code> 的 <code>return 0</code> 回到 <code>ws_read_loop</code> 继续 poll。
+          WebSocket 线程此后就只是个信令邮差。</span></li>
+        <li><b>真正干活的是 answer 之前就起好的喂帧线程</b>
+          <span class="d">—— <code>wrtc_routes.c</code> 里第 ⑪ 步「起喂帧线程」在第 ⑫ 步「输出 answer」<b>之前</b>。
+          answer 不是启动开关，只是回执。</span></li>
+        <li><b>稳态没有调用链，只有线程和回调</b>
+          <span class="d">—— 喂帧线程循环、pacer task 循环、TWCC 探针回调、看门狗循环，四者并行。</span></li>
+      </ul>
+
+      <div class="callout">
+        <b>关于本图的准确性：</b>函数名与行号均取自当前代码库（2026-11-18）。
+        行号会随代码演进漂移，函数名是稳定锚点。
+        本图不包含浏览器侧代码 —— 远端只在第 3 节作为一个端点出现。
+      </div>
+    </div>
+  </section>
+
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  /* ============================================================
+   * 线程定义（色 + 名称 + 入口 + 文件行号 + 说明）
+   * ============================================================ */
+  var LANES = [
+    { id:"sig",  name:"信令线程",           color:"#2dd4bf",
+      entry:"ws_thread() / conn_thread()",
+      file:"wrtc_ws.c:820 / http_server.c:805",
+      cnt:"全局 1 条 + 每连接 1 条",
+      what:"收 offer → 调 wrtc_negotiate() → 把 answer 回出去。<b>只做信令搬运</b>，" +
+           "协商的实际执行在 GMainLoop 线程，本线程在 emit_and_wait 里阻塞等待。" },
+
+    { id:"main", name:"GMainLoop 线程",     color:"#4ade80",
+      entry:"loop_thread()",
+      file:"wrtc_bridge.c:1469 （创建于 1690）",
+      cnt:"全局 1 条",
+      what:"跑 <code>g_main_loop_run()</code>，用<b>全局默认 context</b>。" +
+           "所有 GstPromise 回调（promise_done_cb / answer_created_cb）在这里派发；" +
+           "webrtcbin 的 notify::ice-gathering-state、on-ice-candidate、pad-added、" +
+           "notify::connection-state 也落在这里或其内部线程。<b>整个子系统的心脏。</b>" },
+
+    { id:"strm", name:"GStreamer streaming", color:"#fb923c",
+      entry:"chain(): appsrc → pay → cf → pacer",
+      file:"GStreamer 内部创建",
+      cnt:"每段链路 1 条",
+      what:"推 appsrc 时触发整条 chain，直到 <code>gst_pad_push</code> 进 pacer 的 sink 才返回。" +
+           "<b>探针①（RTP 出口）与探针②（TWCC 事件）都在这个线程上跑</b>。" +
+           "GCC 的全部计算也在这里 —— 所以探针里绝对不能阻塞。" },
+
+    { id:"pace", name:"pacer task 线程",    color:"#a78bfa",
+      entry:"gst_wrtc_pacer_task()",
+      file:"wrtc_pacer.c:2013 （start_task）",
+      cnt:"每个 pacer 元素 1 条",
+      what:"自研元素自己的循环，<code>DrainQueue</code> 按 pacing 速率分批出队 → " +
+           "<code>gst_pad_push</code> 到 webrtcbin。<b>I 帧被摊开成多批就发生在这里。</b>" +
+           "GCC 改 bitrate 属性后，下一轮就会用新速率。" },
+
+    { id:"feed", name:"喂帧线程",           color:"#f472b6",
+      entry:"wrtc_video_feed_thread()",
+      file:"wrtc_video.c:802 （创建于 routes.c:1182）",
+      cnt:"每会话 1 条",
+      what:"<code>stream_queue_get(200ms)</code> → 打 PTS → <code>gst_app_src_push_buffer()</code>。" +
+           "顺带每 2s 调 <code>wrtc_stats_poll()</code> 判对端活性、响应 PLI 请求 IDR。" +
+           "<b>answer 之前就已启动</b>，是媒体面唯一主驱动。" },
+
+    { id:"dog",  name:"看门狗线程",         color:"#fbbf24",
+      entry:"watchdog_thread()",
+      file:"wrtc_bridge.c:1423 （创建于 1710）",
+      cnt:"全局 1 条",
+      what:"每 2s 调 <code>wrtc_session_reap_zombies()</code>，按 <code>connection-state</code> + " +
+           "静默时长判死并回收会话。没有它，用户刷新一次页面就永久失声（扬声器被僵尸会话占住）。" },
+
+    { id:"enc",  name:"编码线程（enc_worker）", color:"#60a5fa",
+      entry:"VideoEncoder / enc_worker",
+      file:"lib/media/stream/enc_worker.c",
+      cnt:"编码器自带",
+      what:"接收 <code>pfn_set_encode_bps()</code> 下发的目标码率。<b>这是唯一真正降低产出的环节</b>" +
+           "—— pacer 只把包摊开，只有编码器降码率才能减少总量。" },
+
+    { id:"net",  name:"libnice / socket",   color:"#94a3b8",
+      entry:"webrtcbin 内部 ICE",
+      file:"GStreamer 内部",
+      cnt:"内部",
+      what:"ICE 收集与连通性检查、DTLS 握手、SRTP 加解密、UDP 收发。" +
+           "<b>应用完全不参与</b>，只能通过 connection-state 观察结果。" }
+  ];
+
+  /* ============================================================
+   * 步骤定义
+   *   lane : 执行该步的线程 id
+   *   to   : 若有跨线程箭头，目标线程 id
+   *   block: true = 发出后阻塞等待（虚线箭头）
+   *   kind : call | notify | wake | data | exec
+   * ============================================================ */
+  var STEPS = [
+    /* ---------- Phase A ---------- */
+    { ph:"A", lane:"sig", title:"收到 WS 文本帧，解析 JSON",
+      fn:"ws_handle_message()  —  wrtc_ws.c:342",
+      desc:"<code>ws_thread</code> 的 <code>curl_ws_recv</code> 攒够分片后进入本函数。" +
+           "取出 <code>type=\"offer\"</code>、<code>session</code>、<code>sdp</code>。" +
+           "坏 JSON 只记日志不断连接。",
+      code:'<span class="k">if</span> (0 == strcmp(ac_type, <span class="s">"offer"</span>))\n' +
+           '{\n' +
+           '    wrtc_json_get_string(pst_json, <span class="s">"session"</span>, ac_session, ...);\n' +
+           '    wrtc_json_get_string(pst_json, <span class="s">"sdp"</span>, psz_sdp, WRTC_SDP_MAX);\n' +
+           '    <span class="c">/* ↓ 仍在【信令线程】上同步执行 */</span>\n' +
+           '    s32_rc = <span class="f">wrtc_negotiate</span>(pst_ws->pst_bridge, psz_sdp, ...);\n' +
+           '}' },
+
+    { ph:"A", lane:"sig", title:"wrtc_negotiate 开始：回收僵尸 + 建会话",
+      fn:"wrtc_negotiate()  —  wrtc_routes.c:236",
+      desc:"先 <code>wrtc_session_reap_zombies(bridge, 1)</code> 腾出槽位，" +
+           "再 <code>wrtc_session_new()</code> 建 pipeline、appsrc、payloader、pacer。" +
+           "<b>注意：此时还没有任何 webrtcbin 交互。</b>",
+      code:'u32_reaped = <span class="f">wrtc_session_reap_zombies</span>(pst_bridge, <span class="nm">1</span>);\n' +
+           'pst_sess = <span class="f">wrtc_session_new</span>(pst_bridge, pst_bridge->u32_next_id++, u32_twcc_id);\n' +
+           'pst_bridge->apst_sessions[u32_slot] = pst_sess;' },
+
+    { ph:"A", lane:"sig", title:"管道进入 PLAYING",
+      fn:"gst_element_set_state(pipeline, PLAYING)",
+      desc:"管道起播。此刻 appsrc 里还没有数据，因为喂帧线程还没起。" +
+           "管道必须<b>先于</b> set-remote-description 起播，否则后续 pad 处于 blocking 状态。",
+      code:'<span class="k">if</span> (GST_STATE_CHANGE_FAILURE ==\n' +
+           '    <span class="f">gst_element_set_state</span>(pst_sess->pst_pipeline, GST_STATE_PLAYING))\n' +
+           '{\n' +
+           '    <span class="k">goto</span> on_fail;\n' +
+           '}' },
+
+    /* ---------- Phase B ---------- */
+    { ph:"B", lane:"sig", to:"main", block:true, kind:"call",
+      title:"set-remote-description：发信号后立刻阻塞",
+      fn:"emit_and_wait(\"set-remote-description\")  —  wrtc_routes.c",
+      desc:"<b>这里就是跨线程交接点。</b>信令线程创建 promise 并 emit，" +
+           "然后马上睡在 <code>wrtc_wait_finish()</code> 的条件变量上（3 秒超时）。" +
+           "实际执行发生在 GMainLoop 线程。",
+      code:'pst_promise = <span class="f">gst_promise_new_with_change_func</span>(\n' +
+           '                  wrtc_gst_promise_done_cb, pst_wait, NULL);\n' +
+           '<span class="f">g_signal_emit_by_name</span>(pst_webrtc, psz_signal, p_arg1, pst_promise);\n' +
+           '\n' +
+           '<span class="c">/* ★ 信令线程在此【阻塞】，等 GMainLoop 线程唤醒 */</span>\n' +
+           's32_ret = <span class="f">wrtc_wait_finish</span>(pst_wait, WRTC_PROMISE_TIMEOUT_MS);' },
+
+    { ph:"B", lane:"main", title:"GMainLoop 线程执行 set-remote-description",
+      fn:"webrtcbin 内部处理",
+      desc:"webrtcbin 解析远端 SDP，建立 m-line ↔ transceiver 映射，" +
+           "提取远端 ICE 凭据与 DTLS 指纹，然后 resolve promise。",
+      code:'<span class="c">/* 在 GMainLoop 线程上：解析远端描述并落库 */</span>\n' +
+           '<span class="c">/* 完成后 gst_promise_resolve() 会派发 change-func */</span>' },
+
+    { ph:"B", lane:"main", to:"sig", kind:"wake",
+      title:"promise 回调唤醒信令线程",
+      fn:"wrtc_gst_promise_done_cb()  —  wrtc_bridge.c:82",
+      desc:"promise 的 change-func 在 <b>GMainLoop 线程</b>被派发，" +
+           "里面 <code>wrtc_wait_signal()</code> 对条件变量 broadcast，" +
+           "信令线程从 <code>pthread_cond_timedwait</code> 返回。",
+      code:'<span class="k">void</span> <span class="f">wrtc_gst_promise_done_cb</span>(GstPromise *pst_promise, gpointer p_user)\n' +
+           '{\n' +
+           '    wrtc_wait_t *pst_wait = (wrtc_wait_t *)p_user;\n' +
+           '    (void)pst_promise;\n' +
+           '    <span class="f">wrtc_wait_signal</span>(pst_wait);   <span class="c">/* cond broadcast */</span>\n' +
+           '}' },
+
+    { ph:"B", lane:"sig", title:"申请 sink pad 并链接发送链",
+      fn:"request_pad_simple(\"sink_%u\") + gst_pad_link ×3",
+      desc:"按下标申请 webrtcbin 的 sink pad，再从下游往上游链：" +
+           "<code>pacer.src → webrtc.sink_N</code>、<code>cf.src → pacer.sink</code>、" +
+           "<code>pay.src → cf.sink</code>。<b>顺序不能反</b> —— 上游先接好会立刻推数据，下游未接就 FLOW_NOT_LINKED 停摆。",
+      code:'pst_sink_pad = <span class="f">gst_element_request_pad_simple</span>(pst_webrtc, asz_pad);\n' +
+           '\n' +
+           '<span class="c">/* ① 最下游先接 */</span>\n' +
+           '<span class="f">gst_pad_link</span>(pst_pc_src, pst_sink_pad);\n' +
+           '<span class="c">/* ② */</span>\n' +
+           '<span class="f">gst_pad_link</span>(pst_cf_src, pst_pc_sink);\n' +
+           '<span class="c">/* ③ 最后接上游 */</span>\n' +
+           '<span class="f">gst_pad_link</span>(pst_pay_pad, pst_cf_sink);' },
+
+    { ph:"B", lane:"sig", title:"挂 RTP 出口探针",
+      fn:"wrtc_video_on_rtp_out_buffer()  —  wrtc_bridge.c:267",
+      desc:"挂 <code>pay.src</code>，类型必须同时含 BUFFER <b>和</b> BUFFER_LIST。" +
+           "只挂 BUFFER 会漏掉占流量 99% 的批量推送（大帧走 <code>gst_pad_push_list</code>）。" +
+           "回调跑在 streaming 线程。",
+      code:'(void)<span class="f">gst_pad_add_probe</span>(pst_out_pad,\n' +
+           '                        GST_PAD_PROBE_TYPE_BUFFER |\n' +
+           '                        GST_PAD_PROBE_TYPE_BUFFER_LIST,\n' +
+           '                        <span class="f">wrtc_video_on_rtp_out_buffer</span>, pst_sess, NULL);' },
+
+    { ph:"B", lane:"sig", title:"挂 TWCC 事件探针（GCC 的唯一输入）",
+      fn:"wrtc_video_on_twcc_event()  —  wrtc_bridge.c:888",
+      desc:"类型必须是 <b>EVENT_UPSTREAM</b>。挂 DOWNSTREAM 永远不触发且<b>零报错</b>。" +
+           "挂在 <code>pay.src</code> 是因为 webrtcbin 收到后 <code>gst_pad_event_default</code> 会转发给 peer。",
+      code:'(void)<span class="f">gst_pad_add_probe</span>(pst_cc_pad,\n' +
+           '                        GST_PAD_PROBE_TYPE_EVENT_UPSTREAM,\n' +
+           '                        <span class="f">wrtc_video_on_twcc_event</span>, pst_sess, NULL);' },
+
+    { ph:"B", lane:"sig", to:"main", block:true, kind:"call",
+      title:"create-answer 第一次",
+      fn:"create-answer  #1",
+      desc:"生成第一份 answer。这份<b>会被丢弃</b> —— " +
+           "因为此时视频 transceiver 还不存在，没法往它上面设 codec-preferences（extmap）。",
+      code:'<span class="c">/* 第一次：只为触发 transceiver 创建 */</span>\n' +
+           'pst_promise = <span class="f">gst_promise_new_with_change_func</span>(\n' +
+           '                  writc_gst_answer_created_cb, &st_ans, NULL);\n' +
+           '<span class="f">g_signal_emit_by_name</span>(pst_webrtc, <span class="s">"create-answer"</span>, NULL, pst_promise);\n' +
+           '<span class="f">wrtc_wait_finish</span>(&st_ans.st_wait, WRTC_PROMISE_TIMEOUT_MS);' },
+
+    { ph:"B", lane:"sig", title:"给视频 transceiver 注入 extmap",
+      fn:"get-transceivers → g_object_set(tr, \"codec-preferences\")",
+      desc:"用 <code>kind == GST_WEBRTC_KIND_VIDEO</code> 定位（<b>不能用 mline</b>，" +
+           "此时它还是 -1）。把带 <code>extmap-N</code> 的 caps 设进去，" +
+           "webrtcbin 生成 SDP 时会优先读它。",
+      code:'<span class="f">g_signal_emit_by_name</span>(pst_webrtc, <span class="s">"get-transceivers"</span>, &pst_arr);\n' +
+           '<span class="f">g_object_get</span>(pst_one, <span class="s">"kind"</span>, &s32_kind, NULL);\n' +
+           '<span class="k">if</span> (GST_WEBRTC_KIND_VIDEO == s32_kind) { <span class="c">/* 命中 */</span> }\n' +
+           '\n' +
+           '<span class="f">g_object_set</span>(pst_tr_v, <span class="s">"codec-preferences"</span>, pst_c, NULL);' },
+
+    { ph:"B", lane:"sig", to:"main", block:true, kind:"call",
+      title:"create-answer 第二次（带 extmap，这才是发出去的）",
+      fn:"create-answer  #2",
+      desc:"丢掉第一份，重新生成。<b>第二份才带 <code>a=extmap:N transport-wide-cc</code></b>，" +
+           "也才是最终回给浏览器的那个。",
+      code:'<span class="f">gst_mini_object_unref</span>(GST_MINI_OBJECT(pst_answer));\n' +
+           'pst_answer = NULL;\n' +
+           '\n' +
+           'pst_p2 = <span class="f">gst_promise_new_with_change_func</span>(wrtc_gst_answer_created_cb, &st_ans, NULL);\n' +
+           '<span class="f">g_signal_emit_by_name</span>(pst_webrtc, <span class="s">"create-answer"</span>, NULL, pst_p2);\n' +
+           '<span class="f">wrtc_wait_finish</span>(&st_ans.st_wait, WRTC_PROMISE_TIMEOUT_MS);' },
+
+    { ph:"B", lane:"sig", to:"main", block:true, kind:"call",
+      title:"set-local-description：ICE 从这里才开始收集",
+      fn:"set-local-description",
+      desc:"回填本地描述。<b>在此之前 webrtcbin 一个候选都不会收集</b> —— " +
+           "这也是为什么 STUN/TURN 必须在 PLAYING 之前设好。",
+      code:'<span class="f">g_signal_emit_by_name</span>(pst_webrtc, <span class="s">"set-local-description"</span>,\n' +
+           '                     pst_answer, pst_promise);\n' +
+           '<span class="f">wrtc_wait_finish</span>(&st_wait, WRTC_PROMISE_TIMEOUT_MS);' },
+
+    { ph:"B", lane:"main", to:"sig", kind:"wake",
+      title:"ICE 收集完成，唤醒信令线程",
+      fn:"wrtc_gst_ice_gathering_cb()  —  wrtc_bridge.c:112",
+      desc:"libnice 收集完毕后 <code>notify::ice-gathering-state</code> 变 COMPLETE，" +
+           "回调对<b>会话自己的</b>条件变量 broadcast（注意这里是 <code>pst_sess->st_cond</code>，" +
+           "不是 wait 的条件变量）。",
+      code:'<span class="k">if</span> (WRTC_ICE_GATHERING_COMPLETE == (int32_t)e_state)\n' +
+           '{\n' +
+           '    pst_sess->s32_gather_done = <span class="nm">1</span>;\n' +
+           '    <span class="f">pthread_cond_broadcast</span>(&pst_sess->st_cond);\n' +
+           '}' },
+
+    { ph:"B", lane:"sig", title:"读出 local-description，去掉 IPv6 候选",
+      fn:"g_object_get(\"local-description\") + wrtc_sdp_strip_ipv6_candidates()",
+      desc:"此时 SDP 才含全部 candidate。然后删掉 IPv6 候选 —— " +
+           "移动网络下 v6 路径是单向的（下行通、RTCP 回程全丢），删掉后 ICE 自然退回 IPv4。",
+      code:'<span class="f">g_object_get</span>(pst_webrtc, <span class="s">"local-description"</span>, &pst_local, NULL);\n' +
+           'gchar *psz_txt = <span class="f">gst_sdp_message_as_text</span>(pst_local->sdp);\n' +
+           's32_n = <span class="f">wrtc_sdp_strip_ipv6_candidates</span>(psz_txt, psz_answer_out, u32_answer_cap);' },
+
+    { ph:"B", lane:"sig", title:"拉起喂帧线程",
+      fn:"pthread_create(wrtc_video_feed_thread)  —  wrtc_routes.c:1182",
+      desc:"<b>这一步在「输出 answer」之前。</b>所以 answer 交到调用者手上时，" +
+           "喂帧线程已经在往 appsrc 灌帧了 —— answer 不是启动开关，只是回执。",
+      code:'pst_sess->s32_feed_run = <span class="nm">1</span>;\n' +
+           '<span class="k">if</span> (0 != <span class="f">pthread_create</span>(&pst_sess->st_feed_thr, NULL,\n' +
+           '                       <span class="f">wrtc_video_feed_thread</span>, pst_sess))\n' +
+           '{\n' +
+           '    pst_sess->s32_feed_run = <span class="nm">0</span>;\n' +
+           '    <span class="k">goto</span> on_fail;\n' +
+           '}' },
+
+    /* ---------- Phase C ---------- */
+    { ph:"C", lane:"sig", title:"把 answer 回给服务器",
+      fn:"ws_send_answer() → curl_ws_send()",
+      desc:"返回 <code>wrtc_negotiate()</code> 后，信令线程把 answer 封成 JSON 发出去。" +
+           "<b>发完就 <code>return 0</code> 回到 <code>ws_read_loop</code> 继续 poll</b> —— " +
+           "此后 WS 线程只是个信令邮差，不再参与媒体。",
+      code:'s32_rc = <span class="f">wrtc_negotiate</span>(pst_ws->pst_bridge, psz_sdp, ...);\n' +
+           '<span class="k">if</span> (0 == s32_rc)\n' +
+           '{\n' +
+           '    <span class="f">ws_send_answer</span>(pst_curl, ac_session, <span class="nm">1</span>, psz_answer, ...);\n' +
+           '}\n' +
+           'free(psz_answer);\n' +
+           '<span class="k">return</span> <span class="nm">0</span>;   <span class="c">/* ← 回到 ws_read_loop 的 poll */</span>' },
+
+    /* ---------- Phase D ---------- */
+    { ph:"D", lane:"feed", title:"喂帧线程主循环",
+      fn:"wrtc_video_feed_thread()  —  wrtc_video.c:802",
+      desc:"每轮：<code>wrtc_stats_poll()</code> → 处理 PLI → <code>stream_queue_get(200ms)</code> → " +
+           "打 PTS → <code>push_buffer()</code>。<b>不按 fps 节拍</b>，队列给多快就吃多快。" +
+           "首帧会把序号对齐到队列最新帧（修「稳定 1 秒延迟」）。",
+      code:'<span class="k">while</span> (0 != pst_sess->s32_feed_run)\n' +
+           '{\n' +
+           '    <span class="f">wrtc_stats_poll</span>(pst_sess);\n' +
+           '    <span class="f">feed_handle_keyframe_req</span>(pst_sess, pst_bridge);\n' +
+           '    pst_frame = <span class="f">stream_queue_get</span>(pst_bridge->st_cfg.pst_stream_queue,\n' +
+           '                                 pst_sess->u64_seq, <span class="nm">200</span>);\n' +
+           '    <span class="k">if</span> (NULL == pst_frame) { <span class="k">continue</span>; }\n' +
+           '    <span class="f">feed_build_and_push</span>(pst_sess, pst_frame, u32_fps);\n' +
+           '    <span class="f">feed_dump_diag</span>(pst_sess, pst_bridge);\n' +
+           '}' },
+
+    { ph:"D", lane:"feed", to:"strm", kind:"data",
+      title:"push_buffer 触发整条 chain",
+      fn:"gst_app_src_push_buffer() → chain(pay→cf→pacer)",
+      desc:"<code>push_buffer</code> 是同步调用：GStreamer 在<b>本线程</b>跑完整条 chain，" +
+           "直到 <code>gst_pad_push</code> 进 pacer 的 sink 才返回。" +
+           "所以探针①②也在喂帧线程上跑。",
+      code:'e_ret = <span class="f">gst_app_src_push_buffer</span>(GST_APP_SRC(pst_sess->pst_appsrc), pst_buf);\n' +
+           '<span class="c">/* ↑ 内部同步跑完 pay → cf → pacer.sink 才返回 */</span>' },
+
+    { ph:"D", lane:"strm", title:"pacer 的 chain：入队后立刻返回",
+      fn:"gst_wrtc_pacer_chain()",
+      desc:"pacer 的 chain 只做<b>入队</b>，不在这里睡。" +
+           "真正按速率放行是它自己的 task 线程干的。这就是为什么 pacing 不会卡住喂帧线程。",
+      code:'<span class="c">/* chain 里：只入队，不阻塞 */</span>\n' +
+           '<span class="f">g_queue_push_tail</span>(pst_self->pst_queue, pst_buf);\n' +
+           '<span class="f">gst_pad_start_task</span>(pst_pad, gst_wrtc_pacer_task, pst_self, NULL);' },
+
+    { ph:"D", lane:"pace", to:"main", kind:"data",
+      title:"pacer task 按速率分批放行",
+      fn:"gst_wrtc_pacer_task() → DrainQueue → gst_pad_push",
+      desc:"按 <code>budget = pacing_rate × elapsed</code> 累积债务，分批 push 到 webrtcbin。" +
+           "<b>I 帧被摊成多批就在这里发生</b>：一帧 148KB、速率 4Mbps 时批间隔恒为 40ms，" +
+           "跨批次时间 ≈ I帧比特 / 速率。",
+      code:'<span class="k">while</span> (budget > 0 && !g_queue_is_empty(pst_queue))\n' +
+           '{\n' +
+           '    pst_buf = <span class="f">g_queue_pop_head</span>(pst_queue);\n' +
+           '    <span class="f">gst_pad_push</span>(pst_src_pad, pst_buf);   <span class="c">/* → webrtcbin.sink_N */</span>\n' +
+           '}' },
+
+    { ph:"D", lane:"main", to:"strm", kind:"notify",
+      title:"rtpsession 推 TWCC 事件到上游",
+      fn:"RTPTWCCPackets  (GST_EVENT_CUSTOM_UPSTREAM)",
+      desc:"浏览器回的 transport-cc 被 rtpsession 解析后<b>无条件</b>向上游推事件，" +
+           "含每包 <code>seqnum / local-ts / remote-ts / size / lost</code>。" +
+           "<b>这是 GCC 唯一的数据来源</b>，比 <code>gst-twcc-stats</code> 的平均值精确得多。",
+      code:'<span class="c">/* 事件由 webrtcbin 内部产生，沿 pay.src 向上游传播 */</span>\n' +
+           '<span class="c">/* 被探针②接住 ↓ */</span>' },
+
+    { ph:"D", lane:"strm", title:"探针②接住 TWCC，跑 GCC",
+      fn:"wrtc_video_on_twcc_event() → wrtc_gcc_on_packets()  —  wrtc_bridge.c:888",
+      desc:"逐包解析 → <code>owd_diag_update()</code> 做到达侧统计 → " +
+           "<code>wrtc_gcc_on_packets()</code> 跑分组/趋势线/过载检测/AIMD。" +
+           "全部在 streaming 线程上，<b>不能阻塞</b>。",
+      code:'<span class="k">if</span> (0 != <span class="f">g_strcmp0</span>(<span class="f">gst_structure_get_name</span>(pst_st), <span class="s">"RTPTWCCPackets"</span>))\n' +
+           '{\n' +
+           '    <span class="k">return</span> GST_PAD_PROBE_OK;\n' +
+           '}\n' +
+           '<span class="f">owd_diag_update</span>(pst_sess, pst_sess->ast_gcc_pkt, u32_used);\n' +
+           'b_changed = <span class="f">wrtc_gcc_on_packets</span>(&pst_sess->st_gcc, pst_sess->ast_gcc_pkt, u32_used, u64_now_ns);' },
+
+    { ph:"D", lane:"strm", to:"pace", kind:"call",
+      title:"GCC 结果下发：改 pacer 速率",
+      fn:"wrtc_gcc_apply_bitrate()  —  wrtc_bridge.c:1048",
+      desc:"<code>pace = est × 1.1</code>（有 TWCC）/ <code>× 2.5</code>（首个反馈未到）。" +
+           "写 <code>pacer</code> 的 <code>bitrate</code> 属性 —— pacer task 下一轮就用新速率，" +
+           "<b>无锁跨线程</b>（属性内部有 st_lock 保护一次读写）。",
+      code:'u32_pace_bps = u32_bps * <span class="nm">11</span> / <span class="nm">10</span>;   <span class="c">/* 1.1 */</span>\n' +
+           '\n' +
+           '<span class="f">g_object_set</span>(pst_sess->pst_pacer, <span class="s">"bitrate"</span>, u32_pace_bps, NULL);' },
+
+    { ph:"D", lane:"strm", to:"enc", kind:"call",
+      title:"GCC 结果下发：改编码器码率",
+      fn:"pfn_set_encode_bps(est × 80%)",
+      desc:"编码目标 = <code>est × WRTC_ENC_BPS_PCT(80%)</code>，再<b>硬钳到 nominal</b>。" +
+           "80% 是为了覆盖音频/RTCP/FEC 等非视频开销；钳制则防止 GCC 升到天花板后" +
+           "把编码器推出产品契约（实测曾超 54%）。变化 &lt;10% 不下发，避免画质抖动。",
+      code:'u32_enc_bps = u32_bps * WRTC_ENC_BPS_PCT / <span class="nm">100</span>;\n' +
+           '\n' +
+           '<span class="k">if</span> (u32_enc_bps > pst_br->st_cfg.u32_nominal_bps)\n' +
+           '{\n' +
+           '    u32_enc_bps = pst_br->st_cfg.u32_nominal_bps;   <span class="c">/* 硬钳 */</span>\n' +
+           '}\n' +
+           'pst_bridge->st_cfg.<span class="f">pfn_set_encode_bps</span>(p_user, u32_enc_bps);' },
+
+    { ph:"D", lane:"feed", title:"喂帧线程顺带做对端活性 + PLI",
+      fn:"wrtc_stats_poll()  —  wrtc_stats.c:607",
+      desc:"每 2s 发一次 <code>get-stats</code>：判对端活性（写 <code>ast_peer[]</code> 槽位）、" +
+           "读 <code>pli-count</code> / <code>fir-count</code>。对端要关键帧就回调 " +
+           "<code>pfn_keyframe_request()</code> 让编码器插 IDR。",
+      code:'<span class="k">if</span> (wrtc_stats_take_keyframe_request(pst_sess))\n' +
+           '{\n' +
+           '    pst_bridge->st_cfg.<span class="f">pfn_keyframe_request</span>(pst_bridge->st_cfg.p_keyframe_user);\n' +
+           '    CAM_LOG(<span class="s">"[wrtc] session %u: peer asked for a keyframe"</span>, pst_sess->u32_id);\n' +
+           '}' },
+
+    /* ---------- Phase E ---------- */
+    { ph:"E", lane:"dog", title:"看门狗每 2s 判僵尸会话",
+      fn:"wrtc_session_reap_zombies()  —  wrtc_session.c:1145",
+      desc:"依据 <code>connection-state</code> + 静默时长判死。" +
+           "两种计时：从未连上按 <code>START_GRACE</code>（放宽，等手机授权弹窗）；" +
+           "连过又断开按 <code>LOST_GRACE</code>（收紧）。<b>锁内只摘除，锁外才 free。</b>",
+      code:'<span class="k">while</span> (0 != pst_bridge->s32_watchdog_run)\n' +
+           '{\n' +
+           '    <span class="f">nanosleep</span>(&st_req, NULL);          <span class="c">/* 100ms 分段 */</span>\n' +
+           '    <span class="k">if</span> (u32_slept >= WRTC_WATCHDOG_PERIOD_MS)\n' +
+           '    {\n' +
+           '        <span class="f">wrtc_session_reap_zombies</span>(pst_bridge, <span class="nm">0</span>);\n' +
+           '    }\n' +
+           '}' },
+
+    { ph:"E", lane:"dog", title:"回收会话：拆管道 + join 喂帧线程",
+      fn:"wrtc_session_free()",
+      desc:"<code>pst_sess->s32_feed_run = 0</code> → <code>set_state(NULL)</code> → " +
+           "<code>pthread_join(feed_thr)</code>。销毁要在<b>桥锁之外</b>做，" +
+           "否则几十毫秒的拆管道会堵死所有 HTTP 线程。",
+      code:'pst_sess->s32_feed_run = <span class="nm">0</span>;\n' +
+           '<span class="f">gst_element_set_state</span>(pst_sess->pst_pipeline, GST_STATE_NULL);\n' +
+           '<span class="f">pthread_join</span>(pst_sess->st_feed_thr, NULL);\n' +
+           '<span class="c">/* 之后才 free(pst_sess) */</span>' }
+  ];
+
+  var PHASES = {
+    A:{ name:"A · 建会话",   color:"#2dd4bf", desc:"信令线程独占" },
+    B:{ name:"B · 跨线程协商", color:"#4ade80", desc:"信令 ⇄ GMainLoop" },
+    C:{ name:"C · 回信令",   color:"#2dd4bf", desc:"信令线程" },
+    D:{ name:"D · 稳态并行", color:"#f472b6", desc:"四线程并行" },
+    E:{ name:"E · 回收",     color:"#fbbf24", desc:"看门狗" }
+  };
+
+  var COLOR = {};
+  for (var i = 0; i < LANES.length; i++) COLOR[LANES[i].id] = LANES[i].color;
+  var NAME = {};
+  for (var i2 = 0; i2 < LANES.length; i2++) NAME[LANES[i2].id] = LANES[i2].name;
+
+  /* 时序图使用的 6 条泳道（去掉编码线程与网络，避免过宽） */
+  var SEQ_LANES = ["sig","main","strm","pace","feed","dog"];
+
+  /* ============================================================
+   * 1. 渲染线程卡片
+   * ============================================================ */
+  (function renderThreads() {
+    var html = "";
+    for (var i = 0; i < LANES.length; i++) {
+      var t = LANES[i];
+      html +=
+        '<div class="tc" style="--c:' + t.color + '">' +
+          '<div class="tc-h">' +
+            '<span class="tc-name">' + t.name + '</span>' +
+            '<span class="tc-cnt">' + t.cnt + '</span>' +
+          '</div>' +
+          '<div class="tc-b">' +
+            '<div class="tc-fn">' + esc(t.entry) + ' <span class="ln">· ' + esc(t.file) + '</span></div>' +
+            '<div class="tc-t">' + t.what + '</div>' +
+          '</div>' +
+        '</div>';
+    }
+    document.getElementById("threads").innerHTML = html;
+  })();
+
+  function esc(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  /* ============================================================
+   * 2. 时序 SVG
+   * ============================================================ */
+  var W        = 1280;
+  var LHEAD    = 96;                /* 泳道头高度 */
+  var RH       = 88;                /* 每步行高 */
+  var LANE_X0  = 120;
+  var LANE_DX  = 205;
+  var PILL_W   = 178;
+  var PILL_H   = 30;
+
+  function laneX(id) {
+    var idx = SEQ_LANES.indexOf(id);
+    if (idx < 0) return -1;
+    return LANE_X0 + idx * LANE_DX;
+  }
+
+  function buildSvg() {
+    var H = LHEAD + STEPS.length * RH + 24;
+    var out = ['<svg viewBox="0 0 ' + W + ' ' + H + '" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,Segoe UI,PingFang SC,sans-serif">'];
+
+    /* 背景 */
+    out.push('<rect x="0" y="0" width="' + W + '" height="' + H + '" fill="#0a0e13"/>');
+
+    /* 泳道头背景 */
+    out.push('<rect x="0" y="0" width="' + W + '" height="' + LHEAD + '" fill="#101720"/>');
+    out.push('<line x1="0" y1="' + LHEAD + '" x2="' + W + '" y2="' + LHEAD + '" stroke="#243040" stroke-width="1"/>');
+
+    /* 泳道头文字 + 生命线 */
+    for (var i = 0; i < SEQ_LANES.length; i++) {
+      var id = SEQ_LANES[i];
+      var x = laneX(id);
+      var c = COLOR[id];
+
+      out.push('<rect x="' + (x - PILL_W / 2) + '" y="16" width="' + PILL_W + '" height="26" rx="7" fill="' + c + '" fill-opacity="0.16" stroke="' + c + '" stroke-opacity="0.45"/>');
+      out.push('<text x="' + x + '" y="34" text-anchor="middle" font-size="12.5" font-weight="700" fill="' + c + '">' + esc(NAME[id]) + '</text>');
+
+      /* 生命线 */
+      out.push('<line x1="' + x + '" y1="' + (LHEAD - 18) + '" x2="' + x + '" y2="' + (H - 12) + '" stroke="' + c + '" stroke-opacity="0.22" stroke-width="1" stroke-dasharray="3 5"/>');
+    }
+
+    /* 逐步绘制 */
+    for (var s = 0; s < STEPS.length; s++) {
+      var st  = STEPS[s];
+      var y0  = LHEAD + s * RH;
+      var cy  = y0 + 24;            /* pill 中心 */
+      var ay  = y0 + 66;            /* 箭头 y */
+
+      /* 阶段分隔带 */
+      var isPhStart = (s === 0) || (STEPS[s - 1].ph !== st.ph);
+      if (isPhStart) {
+        var pc = PHASES[st.ph].color;
+        out.push('<line x1="76" y1="' + (y0 - 1) + '" x2="' + W + '" y2="' + (y0 - 1) + '" stroke="' + pc + '" stroke-opacity="0.3" stroke-width="1"/>');
+        out.push('<rect x="14" y="' + (y0 + 6) + '" width="52" height="20" rx="5" fill="' + pc + '" fill-opacity="0.16" stroke="' + pc + '" stroke-opacity="0.45"/>');
+        out.push('<text x="40" y="' + (y0 + 20) + '" text-anchor="middle" font-size="11" font-weight="700" fill="' + pc + '">' + st.ph + '</text>');
+      }
+
+      /* 当前步骤高亮带 */
+      if (s === cur) {
+        out.push('<rect x="4" y="' + (y0 + 2) + '" width="' + (W - 8) + '" height="' + (RH - 4) + '" rx="6" fill="#4ade80" fill-opacity="0.07"/>');
+        out.push('<rect x="4" y="' + (y0 + 2) + '" width="3" height="' + (RH - 4) + '" fill="#4ade80"/>');
+      }
+
+      /* 步骤号 */
+      out.push('<text x="40" y="' + (cy + 4) + '" text-anchor="middle" font-size="12" font-weight="700" fill="' +
+               (s === cur ? '#4ade80' : '#4a5a6b') + '">' + (s + 1) + '</text>');
+
+      /* 执行线程 pill（含函数名） */
+      var lx = laneX(st.lane);
+      var c  = COLOR[st.lane];
+      var label = st.fnShort || shortFn(st.fn);
+      out.push('<rect x="' + (lx - PILL_W / 2) + '" y="' + (cy - PILL_H / 2) + '" width="' + PILL_W + '" height="' + PILL_H + '" rx="6" fill="' + c + '" fill-opacity="' + (s === cur ? '0.30' : '0.13') + '" stroke="' + c + '" stroke-opacity="' + (s === cur ? '0.85' : '0.35') + '"/>');
+      out.push('<text x="' + lx + '" y="' + (cy + 3.5) + '" text-anchor="middle" font-size="10.6" font-weight="600" fill="' + c + '">' + esc(label) + '</text>');
+
+      /* 跨线程箭头 */
+      if (st.to) {
+        var tx = laneX(st.to);
+        var tc = COLOR[st.to];
+        var dashed = (st.kind === "call" && st.block) || st.kind === "wake";
+
+        if (dashed) {
+          out.push('<line x1="' + lx + '" y1="' + ay + '" x2="' + tx + '" y2="' + ay + '" stroke="' + tc + '" stroke-opacity="0.7" stroke-width="1.6" stroke-dasharray="5 4"/>');
+        } else {
+          out.push('<line x1="' + lx + '" y1="' + ay + '" x2="' + tx + '" y2="' + ay + '" stroke="' + tc + '" stroke-opacity="0.85" stroke-width="2"/>');
+        }
+
+        /* 箭头尖 */
+        var dir = (tx > lx) ? 1 : -1;
+        var tip  = tx - dir * 2;
+        var base = tip - dir * 10;
+        out.push('<polygon points="' + tip + ',' + ay + ' ' + base + ',' + (ay - 5) + ' ' + base + ',' + (ay + 5) + '" fill="' + tc + '"/>');
+
+        /* 箭头文字 */
+        var mt = (st.kind === "wake") ? "唤醒" : (st.kind === "data" ? "数据" : (st.block ? "阻塞等待" : "调用"));
+        if (st.block) mt = "发出后阻塞等待";
+        out.push('<text x="' + ((lx + tx) / 2) + '" y="' + (ay - 8) + '" text-anchor="middle" font-size="10" font-weight="600" fill="' + tc + '" fill-opacity="0.9">' + mt + '</text>');
+      }
+    }
+
+    out.push('</svg>');
+    return out.join("");
+  }
+
+  /** 从 fn 文本里抽出函数名做 pill 短标签 */
+  function shortFn(fn) {
+    var m = String(fn).split("—")[0].trim();
+    if (m.length > 26) m = m.slice(0, 25) + "…";
+    return m;
+  }
+
+  /* ============================================================
+   * 3. 交互
+   * ============================================================ */
+  var cur = 0;
+  var elSvg   = document.getElementById("svgbox");
+  var elCi    = document.getElementById("ci");
+  var elCt    = document.getElementById("ct");
+  var elDt    = document.getElementById("dt");
+  var elDth   = document.getElementById("dth");
+  var elDf    = document.getElementById("df");
+  var elDd    = document.getElementById("dd");
+  var elDfn   = document.getElementById("dfn");
+  var elDcode = document.getElementById("dcode");
+  var elPh    = document.getElementById("phases");
+  var btnP    = document.getElementById("bp");
+  var btnN    = document.getElementById("bn");
+  var btnR    = document.getElementById("br");
+
+  elCt.textContent = STEPS.length;
+
+  /* 阶段快捷按钮 */
+  (function renderPhases() {
+    var html = "";
+    for (var k in PHASES) {
+      html += '<button class="ph" data-ph="' + k + '">' + PHASES[k].name + '</button>';
+    }
+    elPh.innerHTML = html;
+    elPh.addEventListener("click", function (e) {
+      var t = e.target;
+      if (!t || !t.classList.contains("ph")) return;
+      var p = t.getAttribute("data-ph");
+      for (var i = 0; i < STEPS.length; i++) {
+        if (STEPS[i].ph === p) { go(i); return; }
+      }
+    });
+  })();
+
+  function render() {
+    var s = STEPS[cur];
+
+    elSvg.innerHTML = buildSvg();
+
+    elCi.textContent = String(cur + 1);
+    elDt.textContent = s.title;
+
+    elDth.textContent = NAME[s.lane];
+    elDth.style.setProperty("--c", COLOR[s.lane]);
+
+    elDf.textContent = PHASES[s.ph].name;
+
+    elDd.innerHTML = s.desc;
+
+    elDfn.style.display = "";
+    elDfn.textContent = s.fn;
+
+    if (s.code) {
+      elDcode.style.display = "";
+      elDcode.innerHTML = s.code;
+    } else {
+      elDcode.style.display = "none";
+    }
+
+    btnP.disabled = (cur === 0);
+    btnN.disabled = (cur === STEPS.length - 1);
+
+    /* 高亮当前阶段按钮 */
+    var phs = elPh.querySelectorAll(".ph");
+    for (var i = 0; i < phs.length; i++) {
+      phs[i].classList.toggle("on", phs[i].getAttribute("data-ph") === s.ph);
+    }
+
+    /* 自动滚动到当前步骤 */
+    var y = LHEAD + cur * RH;
+    var boxH = elSvg.clientHeight;
+    var target = y - boxH / 2 + RH / 2;
+    if (target < 0) target = 0;
+    elSvg.scrollTop = target;
+  }
+
+  function go(i) {
+    if (i < 0 || i >= STEPS.length) return;
+    cur = i;
+    render();
+  }
+
+  btnP.addEventListener("click", function () { go(cur - 1); });
+  btnN.addEventListener("click", function () { go(cur + 1); });
+  btnR.addEventListener("click", function () { go(0); });
+
+  document.addEventListener("keydown", function (e) {
+    if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
+    if (e.key === "ArrowLeft")  { go(cur - 1); e.preventDefault(); }
+    if (e.key === "ArrowRight") { go(cur + 1); e.preventDefault(); }
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

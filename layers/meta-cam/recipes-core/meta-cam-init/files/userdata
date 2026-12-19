@@ -1,0 +1,101 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          userdata
+# Required-Start:    mountall udev
+# Required-Stop:
+# Default-Start:     S
+# Default-Stop:
+# Short-Description: Mount and resize /userdata
+# Description:       挂载 userdata 分区（fstab 里标了 noauto）并首次扩容。
+### END INIT INFO
+#
+# 为什么单独一个脚本，而不是把 fstab 那行交给 mountall 处理
+# --------------------------------------------------------
+# mountall 是 S03，udev 是 S04。而 userdata 用 PARTLABEL 定位，需要
+# /dev/disk/by-partlabel/userdata —— 那是【udev 创建】的。所以:
+#
+#   mountall(S03) 想挂 userdata -> 设备链接还不存在 -> "Can't open blockdev"
+#   mountall 若挪到 udev 之后 -> /run 还没挂 -> udevd 建不了 /run/udev
+#                                 -> udev 失效 -> 61-usb-gadget.rules 不生效
+#                                 -> adb 循环枚举
+#
+# 这是个双向依赖。解法：fstab 里给 userdata 加 noauto 让 mountall 跳过它，
+# 由本脚本(S09，在 udev 之后) 负责挂载。
+#
+# 为什么扩容也放在这里：resize2fs 需要分区设备存在，同样依赖 udev。
+# ★ 不动 e2fsck：对已挂载文件系统做 fsck 是危险的。ext4 支持在线扩容
+#   （分区已变大时 resize2fs 可在挂载状态下扩）。出厂 disk-helper 的
+#   resize_ext2() 也只调 resize2fs。
+
+DEV=/dev/disk/by-partlabel/userdata
+MNT=/userdata
+STAMP=$MNT/.resized
+
+log()
+{
+    echo "userdata: $*"
+}
+
+do_mount()
+{
+    if mountpoint -q "$MNT"; then
+        log "$MNT already mounted"
+        return 0
+    fi
+
+    # ★ -L 用 PARTLABEL 查设备（busybox mount 支持），仍是 noauto 语义
+    if mount -t ext4 -o noatime "$DEV" "$MNT"; then
+        log "mounted $DEV -> $MNT"
+        return 0
+    fi
+
+    log "mount failed (device missing or fs corrupt)"
+    return 1
+}
+
+do_resize()
+{
+    if [ ! -x /sbin/resize2fs ]; then
+        log "resize2fs not installed, skip resize"
+        return 0
+    fi
+
+    if [ -e "$STAMP" ]; then
+        log "already resized earlier"
+        return 0
+    fi
+
+    log "resizing to fill partition..."
+    if resize2fs "$DEV"; then
+        # 标记放在 /userdata 内部：重刷 userdata 时会一起清掉，
+        # 下次启动自然重新扩容一次。
+        touch "$STAMP"
+        log "resize done"
+    else
+        log "resize2fs failed (keep current size; check dmesg)"
+    fi
+
+    return 0
+}
+
+case "$1" in
+    start)
+        if [ ! -e "$DEV" ]; then
+            log "$DEV not found (udev not ready?), skip"
+            exit 0
+        fi
+
+        do_mount || exit 0
+        do_resize
+        ;;
+
+    stop)
+        ;;
+
+    *)
+        echo "Usage: $0 {start|stop}"
+        exit 1
+        ;;
+esac
+
+exit 0

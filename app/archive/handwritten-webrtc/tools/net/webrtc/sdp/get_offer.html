@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<!--
+  get_offer.html —— 在 Chrome 里生成一份真实的 WebRTC offer SDP
+
+  为什么需要这个文件：
+    SDP 解析器必须能处理【浏览器真实输出】的字段组合 —— 而 Chrome 的 offer
+    有十几行我们不关心的 a= 行（rtcp-fb / extmap / rtcp-rsize 等）。
+    凭记忆或凭文档片段猜，写出来的解析器一定对不上。
+
+  用法：
+    ① 开发机上起个静态服务器（或直接 file:// 打开也行）
+         cd /home/oysh/rv1126b-ipc/app/tools/net/webrtc/sdp
+         python3 -m http.server 8099
+    ② Chrome 打开 http://127.0.0.1:8099/get_offer.html
+    ③ 点「生成 offer」→ 点「复制」→ 粘贴到终端存成文件
+
+  ⚠️ 必须在 Chrome 里开（Firefox/Safari 的 SDP 字段名有差异）。
+  ⚠️ 要等 ICE 收集完成 —— 否则 a=candidate: 行不全。
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>获取真实 Chrome offer SDP</title>
+<style>
+  body { font-family: -apple-system, "Segoe UI", "Noto Sans CJK SC", sans-serif;
+         margin: 24px; background: #f5f5f5; color: #222; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  .sub { color: #666; font-size: 13px; margin-bottom: 16px; }
+  button { background: #0b62d0; color: #fff; border: 0; border-radius: 6px;
+           padding: 9px 18px; font-size: 14px; cursor: pointer; margin-right: 8px; }
+  button:hover { background: #0a55b4; }
+  button:disabled { background: #aaa; cursor: default; }
+  pre { background: #fff; border: 1px solid #ddd; border-radius: 6px;
+        padding: 14px; font-size: 12px; line-height: 1.5; overflow-x: auto;
+        white-space: pre; max-height: 60vh; }
+  #status { margin: 14px 0; font-size: 13px; }
+  .ok { color: #1a7f37; font-weight: 600; }
+  .err { color: #c00; font-weight: 600; }
+  .hint { background: #fffbe6; border-left: 3px solid #d4a72c;
+          padding: 10px 14px; font-size: 13px; margin: 14px 0; }
+  textarea { position: absolute; left: -9999px; }
+</style>
+</head>
+<body>
+
+<h1>获取真实 Chrome offer SDP</h1>
+<div class="sub">用于校准自研 SDP 解析器（关卡 5）</div>
+
+<button id="btn">生成 offer</button>
+<button id="btncopy" disabled>复制</button>
+
+<div id="status">尚未生成</div>
+
+<div class="hint">
+  <b>两个关键点：</b><br>
+  ① 必须等 <code>ICE gathering</code> 完成 —— 否则 <code>a=candidate:</code> 行不全<br>
+  ② 生成后请把 <b>完整内容</b> 贴回来（含 <code>a=fmtp:</code> / <code>a=ssrc:</code> / <code>a=candidate:</code>）
+</div>
+
+<pre id="out">（等待生成）</pre>
+
+<textarea id="hidden"></textarea>
+
+<script>
+"use strict";
+
+const btn     = document.getElementById('btn');
+const btnCopy = document.getElementById('btncopy');
+const statusEl = document.getElementById('status');
+const outEl    = document.getElementById('out');
+const hidden   = document.getElementById('hidden');
+
+let lastSdp = '';
+
+function setStatus(html, cls) {
+  statusEl.innerHTML = cls ? `<span class="${cls}">${html}</span>` : html;
+}
+
+/**
+ * 等待 ICE 收集完成。
+ * ★ 不能只看 iceGatheringState 的当前值 —— 可能已经完成，也可能马上完成，
+ *   两种都要处理（这是 WebRTC 示例里最常见的 bug 来源）。
+ */
+function waitIceComplete(pc, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    if (pc.iceGatheringState === 'complete') { resolve(); return; }
+
+    const timer = setTimeout(() => {
+      pc.removeEventListener('icegatheringstatechange', onChange);
+      // ★ 超时不算失败 —— 有 host candidate 就够我们用了
+      resolve();
+    }, timeoutMs);
+
+    function onChange() {
+      if (pc.iceGatheringState === 'complete') {
+        clearTimeout(timer);
+        pc.removeEventListener('icegatheringstatechange', onChange);
+        resolve();
+      }
+    }
+    pc.addEventListener('icegatheringstatechange', onChange);
+  });
+}
+
+btn.addEventListener('click', async () => {
+  btn.disabled = true;
+  setStatus('正在生成…');
+
+  try {
+    // ★ 空 iceServers：局域网场景，不需要 STUN/TURN 服务器
+    const pc = new RTCPeerConnection({ iceServers: [] });
+
+    // ★ 加一个 recvonly 的 video transceiver —— 模拟「浏览器要看我们的流」
+    //   这会让 offer 里出现 m=video 行 + sendrecv/recvonly 方向
+    pc.addTransceiver('video', { direction: 'recvonly' });
+
+    // 收 ICE candidate（不收集的话 candidate 行不会进 SDP）
+    pc.addEventListener('icecandidate', () => { /* 由 localDescription 兜底 */ });
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+
+    await waitIceComplete(pc, 4000);
+
+    const sdp = pc.localDescription.sdp;
+    lastSdp = sdp;
+
+    outEl.textContent = sdp;
+    btnCopy.disabled = false;
+
+    const candCount = (sdp.match(/^a=candidate:/gm) || []).length;
+    setStatus(`✅ 已生成（${sdp.length} 字节，${candCount} 个 candidate）`
+              + (candCount === 0 ? ' — ⚠️ 没有 candidate，请等更久或换浏览器' : ''),
+              'ok');
+
+    // 顺手做几个关键字段的自检，方便一眼确认
+    const checks = [
+      ['m=video',            /^m=video /m],
+      ['a=rtpmap H264',      /^a=rtpmap:\d+ H264\/90000/m],
+      ['a=fmtp profile-level-id', /profile-level-id=/],
+      ['a=ssrc',             /^a=ssrc:\d+ /m],
+      ['a=ice-ufrag',        /^a=ice-ufrag:/m],
+      ['a=fingerprint',      /^a=fingerprint:/m],
+      ['a=setup',            /^a=setup:/m],
+    ];
+    const missing = checks.filter(([, re]) => !re.test(sdp)).map(([n]) => n);
+    if (missing.length) {
+      setStatus(statusEl.innerHTML
+        + `<br>⚠️ 缺少字段：${missing.join(', ')}`, 'err');
+    }
+
+    pc.close();
+  } catch (e) {
+    setStatus('❌ 失败：' + e.message, 'err');
+    console.error(e);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+btnCopy.addEventListener('click', async () => {
+  if (!lastSdp) return;
+  try {
+    await navigator.clipboard.writeText(lastSdp);
+    setStatus('✅ 已复制到剪贴板 — 请贴到终端：<br>'
+              + '<code>cat > /tmp/chrome_offer.sdp</code>（粘贴后 Ctrl+D）', 'ok');
+  } catch (e) {
+    // 剪贴板 API 在非 https 下可能被拒 → 退回到 textarea 选中
+    hidden.value = lastSdp;
+    hidden.select();
+    document.execCommand('copy');
+    setStatus('✅ 已复制（兜底方式）', 'ok');
+  }
+});
+</script>
+</body>
+</html>

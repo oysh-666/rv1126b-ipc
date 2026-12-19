@@ -1,0 +1,19 @@
+diff --git a/arch/arm64/boot/dts/rockchip/rv1126b-alientek.dtsi b/arch/arm64/boot/dts/rockchip/rv1126b-alientek.dtsi
+index a4f7e25e9..625099b69 100644
+--- a/arch/arm64/boot/dts/rockchip/rv1126b-alientek.dtsi
++++ b/arch/arm64/boot/dts/rockchip/rv1126b-alientek.dtsi
+@@ -11,7 +11,13 @@ / {
+ 	compatible = "rockchip,rv1126b-evb4-v10", "rockchip,rv1126b";
+ 
+ 	chosen {
+-		bootargs = "earlycon=uart8250,mmio32,0x20810000 console=ttyFIQ0 rw root=PARTUUID=614e0000-0000 rootfstype=ext4 rootwait snd_soc_core.prealloc_buffer_size_kbytes=16 coherent_pool=32K";
++		/*
++		 * 手写 A/B：不在这里写死 root=PARTUUID=<rootfs_a>。
++		 * uboot 的 fit.c 会按 misc 槽位通过环境变量 bootargs 注入
++		 * root=PARTLABEL=rootfs_<slot>（见 board.c 的 board_fdt_chosen_bootargs）。
++		 * 这里仅保留基础 bootargs，root= 交给 uboot 动态设置。
++		 */
++		bootargs = "earlycon=uart8250,mmio32,0x20810000 console=ttyFIQ0 rw rootfstype=squashfs rootwait snd_soc_core.prealloc_buffer_size_kbytes=16 coherent_pool=32K";
+ 	};
+ 
+ 	es8390_sound: es8390-sound {

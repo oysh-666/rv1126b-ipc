@@ -1,0 +1,275 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          sdcard
+# Required-Start:    mountall udev
+# Required-Stop:
+# Default-Start:     S
+# Default-Stop:
+# Short-Description: Mount SD card to /mnt/sdcard
+# Description:       识别 SD 卡控制器并挂载其第一个分区到 /mnt/sdcard。
+### END INIT INFO
+#
+# ===================================================================
+# 为什么需要这个脚本
+# ===================================================================
+#
+# 内核会探测到 SD 卡并创建 /dev/mmcblk1p1，但**不会自动挂载** ——
+# 挂载是用户态的事（fstab / init）。原来 fstab 里根本没有 SD 卡，
+# 所以 /mnt/sdcard 永远是空目录，录像写不进去。
+#
+# ===================================================================
+# ★★ 为什么不写 /dev/mmcblk1p1（这是本脚本最关键的一点）
+# ===================================================================
+#
+# mmcblk<N> 的编号由【内核探测顺序】决定，不是固定的：
+#     mmc0 = eMMC（21470000.mmc）
+#     mmc1 = SD  （21d60000.mmc）
+# 这个对应关系在换板子、换卡、改 dts 中的 mmc 节点顺序、
+# 甚至内核启动时序变化后都可能【翻转】。
+#
+# 如果写死 mmcblk1p1，一旦翻转就会：
+#     · 把 eMMC 的某个分区当 SD 卡挂到 /mnt/sdcard
+#     · 录像往 eMMC 上写 → 写满唯一的数据分区
+#     · 而**真正的 SD 卡没被挂载**，表现为"录像没存到卡上"
+# 这类错误在现场极难发现（日志一切正常，卡也在，就是没数据）。
+#
+# → 改为按【控制器类型】识别：遍历 mmc_host，取 type=SD 的那个。
+#    type 是内核根据卡的响应读出来的，与编号无关，最可靠。
+#
+# ===================================================================
+# ★ 挂载失败时不做 mkdir
+# ===================================================================
+#
+# 根文件系统是只读 squashfs，mkdir 必然失败。
+# 更糟的是：若用 `mkdir -p /mnt/sdcard` 再挂载，
+# 目录已存在（由 recipe 预建）时它静默成功，
+# 于是"SD 卡没插"会被伪装成"一切正常"—— 录像目录看起来存在但写不进去。
+#
+# → 目录由 recipe 预建；本脚本只负责"检查 + 挂载 + 建录像子目录"，
+#    任一步失败都明确报错并留日志。
+#
+# ===================================================================
+# ★ 关于热插拔（removable=0，实测）
+# ===================================================================
+#
+# `/sys/class/block/mmcblk1/removable` 实测为 0 ——
+# 意味着内核不认为它是可移除设备，**拔插不会产生 udev 事件**。
+# 所以本脚本只在启动时挂载一次；拔卡换卡需要重新上电。
+#
+# 若将来硬件/驱动改成会上报插拔（CD 引脚），
+# 在本脚本基础上加一条 udev 规则（RUN+= 调本脚本）即可，
+# 解析逻辑可直接复用。
+
+# SD 卡挂载点（由 recipe 预建在只读根上）
+MNT=/mnt/sdcard
+
+# 录像子目录（cam_media 的默认录像目录是 /mnt/sdcard/record，
+# 见 app/src/media_config.h 的 MEDIA_RECORD_DIR_DEFAULT）
+REC_SUBDIR=record
+
+log()
+{
+    # 与 /etc/init.d/userdata 保持同款输出格式，便于同一套方法排查
+    echo "sdcard: $*"
+    # ★ 同时写 /dev/kmsg：启动早期控制台可能还没准备好，
+    #   而 dmesg 是事后排查的第一现场（用户只有串口/adb 时都看得到）
+    echo "sdcard: $*" > /dev/kmsg 2>/dev/null || true
+}
+
+# -------------------------------------------------------------------
+# 找到 SD 卡的分区设备
+#
+# 输出设备路径到 stdout；找不到返回 1（且不输出任何内容，
+# 避免调用方拿到空串后拼出 "/dev/p1" 这种看似合法的路径）。
+# -------------------------------------------------------------------
+find_sd_part()
+{
+    for host in /sys/class/mmc_host/mmc*; do
+        [ -d "$host" ] || continue
+
+        # ★ type 是内核根据卡的响应读出的（SD / MMC / SDIO…）
+        #   与 mmcblk<N> 编号无关，是识别"哪张是 SD 卡"的唯一可靠依据
+        #
+        # ⚠️ 用 sed -n "1p" 而不是 head -1：
+        #    本板 BusyBox 的 head 【既不支持 -n 也不支持 -1】
+        #    （实测 `head -1` 报 "invalid option -- '1'"，
+        #      连 help 都只有一句 Usage）。
+        #    用 head 会让 type 恒为空串 → 永远找不到 SD 卡，
+        #    而脚本表现为"安安静静跳过"，极难看出是工具不兼容。
+        type=$(cat "$host"/*/type 2>/dev/null | sed -n '1p')
+        [ "$type" = "SD" ] || continue
+
+        # 该控制器下的块设备名（mmcblkX）—— 由 sysfs 给出，
+        # 不靠猜编号
+        blk=$(ls "$host"/*/block/ 2>/dev/null | sed -n '1p')
+        [ -n "$blk" ] || continue
+
+        # 第一个分区（SD 卡通常是单分区）
+        # ★ 用通配符展开而不是拼 "p1"：某些卡可能直接是整个设备
+        #   （无分区表），此时 /dev/mmcblkX 本身就可用。
+        for cand in /dev/${blk}p1 /dev/${blk}; do
+            if [ -b "$cand" ]; then
+                echo "$cand"
+                return 0
+            fi
+        done
+    done
+
+    return 1
+}
+
+# -------------------------------------------------------------------
+# 挂载前的文件系统检查
+#
+# ★ 为什么要做：vfat 分区在【掉电】后容易被标记为脏（dirty bit）。
+#   录像机断电是常态，不清脏标志的话内核会拒绝挂载
+#   （或只读挂载），表现为"卡好好的但挂不上"。
+#
+# ★ 只对 vfat 做自动修复：
+#   -a 会自动修复可以安全修复的问题（不交互）
+#   ext4 等日志型文件系统本身能恢复，不做额外处理（也避免误伤）。
+# -------------------------------------------------------------------
+fsck_if_needed()
+{
+    dev=$1
+    fstype=$2
+
+    if [ "$fstype" != "vfat" ]; then
+        return 0
+    fi
+
+    # ★★ 必须显式找路径，不能靠 PATH —— 实测两件事：
+    #    ① 工具装在 /usr/sbin/fsck.vfat（软链到 fsck.fat），**不在 /sbin**
+    #    ② 本镜像的 PATH = /usr/local/bin:/usr/bin:/bin —— **不含 /usr/sbin**
+    #    所以 `command -v fsck.vfat` 找不到，直接写 fsck.vfat 也跑不起来。
+    #    （我第一版写死 /sbin/fsck.vfat → 恒判"未安装" → 静默跳过检查，
+    #      等于白加了 dosfstools 依赖。这个 bug 是从开机日志里发现的：
+    #      dmesg 显示 "fsck.vfat not installed"，而 ls 一看它在 /usr/sbin。）
+    #
+    #    与 blkid 那个坑同类：**别假设工具在 PATH 里或在自己以为的位置**。
+    FSCK=""
+    for cand in /usr/sbin/fsck.vfat /sbin/fsck.vfat /usr/sbin/fsck.fat; do
+        if [ -x "$cand" ]; then
+            FSCK="$cand"
+            break
+        fi
+    done
+
+    if [ -z "$FSCK" ]; then
+        # 不静默跳过：没装工具与"检查通过"是两回事，
+        # 后者会让下次遇到脏标志时无从判断
+        log "no fsck.vfat found, skip check (dirty card may fail to mount)"
+        return 0
+    fi
+
+    log "checking $dev (vfat)..."
+    if "$FSCK" -a "$dev" > /dev/null 2>&1; then
+        log "fsck ok"
+        return 0
+    fi
+
+    # ★ fsck 返回非 0 不代表文件系统一定坏：
+    #   vfat 的返回码 1 表示"已修复错误"，这是成功路径。
+    #   实测常见的就是 1（FAT 表首簇被清零之类）。
+    #   所以这里【不阻断】，让挂载去给最终结论 ——
+    #   若真坏到挂不上，mount 会失败，日志里有更准确的错误。
+    log "fsck returned non-zero (may have repaired errors), try mount anyway"
+    return 0
+}
+
+do_mount()
+{
+    if mountpoint -q "$MNT"; then
+        log "$MNT already mounted"
+        return 0
+    fi
+
+    dev=$(find_sd_part)
+    if [ -z "$dev" ]; then
+        log "no SD card found (searched mmc_host with type=SD), skip"
+        return 1
+    fi
+
+    if [ ! -b "$dev" ]; then
+        log "$dev is not a block device, skip"
+        return 1
+    fi
+
+    # 用 blkid 取文件系统类型
+    #
+    # ⚠️ 必须写 `busybox blkid` 而不是 `blkid`：
+    #    本镜像的 busybox 【没有把 blkid 做成独立软链】——
+    #    实测 `command -v blkid` 为 MISSING，但 `busybox blkid` 可用。
+    #    （对比 mkdir/mount/sed 等都是独立软链，所以这个坑只在这一条上踩到。）
+    #    直接写 blkid 会让 fstype 恒为空 → 脚本判"无文件系统签名"→ 静默跳过，
+    #    表现为"SD 卡明明插着却挂不上"，且日志里看不出是命令不存在。
+    #
+    # ★ 不写死 vfat：用户可能把卡格式化成 ext4/ntfs，写死会导致
+    #   "卡是好的但挂不上"，而日志只说 mount failed，看不出是类型不符。
+    fstype=$(busybox blkid "$dev" 2>/dev/null | sed -n 's/.*TYPE="\([^"]*\)".*/\1/p')
+
+    if [ -z "$fstype" ]; then
+        # 无文件系统签名：可能是没格式化的卡，或分区表损坏
+        log "$dev has no recognizable filesystem (format the card?), skip"
+        return 1
+    fi
+
+    log "found SD partition $dev (fstype=$fstype)"
+
+    fsck_if_needed "$dev" "$fstype"
+
+    # vfat 用 UTF-8 挂载：中文文件名不乱码（现场录像文件名可能含中文）
+    # ★ noatime 减少写入（SD 卡寿命）；sync 不做（性能差很多）
+    if [ "$fstype" = "vfat" ]; then
+        opts="rw,noatime,utf8=1"
+    else
+        opts="rw,noatime"
+    fi
+
+    if mount -t "$fstype" -o "$opts" "$dev" "$MNT"; then
+        log "mounted $dev -> $MNT ($opts)"
+        return 0
+    fi
+
+    log "mount FAILED ($dev, fstype=$fstype) —— check dmesg for details"
+    return 1
+}
+
+# -------------------------------------------------------------------
+# 在 SD 卡上准备录像目录
+#
+# ★ 必须挂载成功后再建：这个目录要落在 SD 卡上（而不是只读根上）。
+# -------------------------------------------------------------------
+do_prepare_dirs()
+{
+    if ! mountpoint -q "$MNT"; then
+        return 0
+    fi
+
+    if mkdir -p "$MNT/$REC_SUBDIR" 2>/dev/null; then
+        log "record dir ready: $MNT/$REC_SUBDIR"
+    else
+        # 挂载成功但建不了目录：只读挂载 / 卡写保护 / 空间满
+        log "WARN cannot create $MNT/$REC_SUBDIR (read-only or full?)"
+    fi
+}
+
+case "$1" in
+    start)
+        do_mount || exit 0
+        do_prepare_dirs
+        ;;
+
+    stop)
+        # 卸载交给 umountfs / halt 流程统一处理。
+        # ★ 不在这里 sync + umount：init 停止顺序里 umountfs 会遍历所有
+        #   挂载点，重复卸载反而可能干扰（且停机流程对失败不敏感）。
+        ;;
+
+    *)
+        echo "Usage: $0 {start|stop}"
+        exit 1
+        ;;
+esac
+
+exit 0

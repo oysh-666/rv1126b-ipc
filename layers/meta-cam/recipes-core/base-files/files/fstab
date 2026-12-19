@@ -1,0 +1,36 @@
+# RV1126B IPC —— 机器专用 fstab
+#
+# 为什么覆盖 poky 默认：poky 的 stock fstab 注释里就写着
+#   "# stock fstab - you probably want to override this with a machine specific one"
+# 默认那份【没有 userdata】，导致 /userdata 不存在、日志与录像无处可写。
+#
+# ★ 本文件必须以换行结尾：busybox mount 解析 fstab 时，若最后一行
+#   无 '\n'，该行会被丢掉（实测），userdata 就挂不上。
+
+# ★ tmpfs 这两条【必须由 mountall(S03) 挂】：udev(S04) 需要 /run 才能建
+#   /run/udev，否则 udevd 直接失效（连带 61-usb-gadget.rules 不生效，
+#   adb 会陷入循环枚举）。所以 mountall 的位置【不能】往后挪。
+/dev/root            /                auto       defaults                            1  1
+proc                 /proc            proc       defaults                            0  0
+devpts               /dev/pts         devpts     mode=0620,ptmxmode=0666,gid=5       0  0
+tmpfs                /run             tmpfs      mode=0755,nodev,nosuid,strictatime  0  0
+tmpfs                /var/volatile    tmpfs      defaults                            0  0
+
+# ★ userdata 用 noauto —— 这是绕开启动顺序矛盾的关键：
+#   mountall(S03) 跑在 udev(S04) 之前，那时 /dev/disk/by-partlabel/userdata
+#   还不存在，mount -a 会报 "Can't open blockdev"。加 noauto 让 mount -a
+#   跳过它，改由 /etc/init.d/userdata(S09) 在 udev 就绪后挂载。
+#   ★ 仍然写 PARTLABEL 而非 /dev/mmcblk0p9：mmcblk<N> 由探测顺序决定，
+#     板上有 SD 卡（mmcblk1），换卡后编号可能变，写死会挂到错误分区。
+PARTLABEL=userdata   /userdata        ext4       noauto,noatime                      0  0
+
+# ★ /tmp 必须是可写的 tmpfs：
+#   librkaiq 的 rk_aiq_uapi2_sysctl_init() 内部会 fopen("/tmp/aiq%d.lock", "w+")
+#   并 fileno() 它做 flock。若 /tmp 落在只读 squashfs 上：
+#     fopen 返回 NULL -> fileno(NULL) 解引用 0x0 -> SIGSEGV
+#   实测 gdb 回溯：
+#     #0 __GI___fileno+4 (ldr w1, [x0], x0=0x0)
+#     #1 rk_aiq_uapi2_sysctl_init+1908  (bl fileno@plt 之后紧跟 bl flock@plt)
+#   字符串证据：0x177218 = "/tmp/aiq%d.lock"
+#   poky 默认不把 /tmp 做成 tmpfs（只有 /var/volatile/tmp），故显式声明。
+tmpfs                /tmp             tmpfs      mode=1777                       0  0

@@ -1,0 +1,175 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          syslog
+# Required-Start:    mountall userdata
+# Required-Stop:
+# Default-Start:     S
+# Default-Stop:      0 1 6
+# Short-Description: rsyslogd for camera application logs
+# Description:       Routes LOCAL0 syslog messages to /userdata/log/<proc>.log
+#                    and /userdata/log/debug.log with size-based rotation.
+### END INIT INFO
+#
+# ==============================================================================
+# syslog.init —— 摄像头项目 rsyslogd 启动脚本（替换 poky 默认的 syslog init）
+# ==============================================================================
+#
+# 启动顺序：userdata(S09) -> syslog(S11) -> cam_app(S92)
+#   · 必须在 userdata 挂载之后：日志目录 /userdata/log 在 /userdata 上
+#   · 必须在 cam_app 之前：应用启动时就调用 syslog()，
+#     /dev/log 不存在时 syslog() 会静默丢弃消息
+#
+# 兜底策略：
+#   · 优先使用 /userdata/log（掉电保留）
+#   · 建目录/写探测文件失败 -> 切换 /etc/rsyslog-cam-fallback.conf（/tmp/log）
+#
+# 兼容：
+#   · 若 /userdata/log/cam.log 是旧版本遗留的普通文件（不是软链接），
+#     先改名为 cam.log.pre-rsyslog，再创建 cam.log -> debug.log 软链接，
+#     让仍引用 cam.log 的旧脚本/文档继续可用。
+# ==============================================================================
+
+NAME=rsyslog
+DAEMON=/usr/sbin/rsyslogd
+PIDFILE=/run/rsyslogd.pid
+CONF_NORMAL=/etc/rsyslog-cam.conf
+CONF_FALLBACK=/etc/rsyslog-cam-fallback.conf
+LOG_NORMAL=/userdata/log
+LOG_FALLBACK=/tmp/log
+ROTATE_SCRIPT=/usr/share/cam/cam-logrotate.sh
+
+[ -x "$DAEMON" ] || exit 0
+
+# 探测目录可写：建目录 + 创建/删除探测文件
+dir_writable() {
+    local d="$1"
+    [ -d "$d" ] || mkdir -p "$d" 2>/dev/null || return 1
+    rm -f "$d/.write_test" 2>/dev/null
+    : > "$d/.write_test" 2>/dev/null || return 1
+    rm -f "$d/.write_test" 2>/dev/null
+    return 0
+}
+
+cleanup_stale_pid() {
+    if [ -f "$PIDFILE" ]; then
+        local p
+        p=$(cat "$PIDFILE" 2>/dev/null)
+        if [ -z "$p" ] || ! kill -0 "$p" 2>/dev/null; then
+            rm -f "$PIDFILE"
+        fi
+    fi
+}
+
+prepare_links() {
+    local dir="$1"
+    # 旧版本 cam_log 直接写 cam.log（普通文件）。改为软链接前先保留旧文件。
+    if [ -f "$dir/cam.log" ] && [ ! -L "$dir/cam.log" ]; then
+        mv -f "$dir/cam.log" "$dir/cam.log.pre-rsyslog" 2>/dev/null
+    fi
+    # 兼容旧脚本/文档：cam.log -> debug.log
+    if [ -f "$dir/debug.log" ] || [ ! -e "$dir/debug.log" ]; then
+        ln -sf debug.log "$dir/cam.log" 2>/dev/null
+    fi
+}
+
+do_start() {
+    local conf="$CONF_NORMAL"
+    local logdir="$LOG_NORMAL"
+
+    cleanup_stale_pid
+
+    if ! dir_writable "$LOG_NORMAL"; then
+        echo "syslog: $LOG_NORMAL not writable, falling back to $LOG_FALLBACK"
+        conf="$CONF_FALLBACK"
+        logdir="$LOG_FALLBACK"
+        mkdir -p "$LOG_FALLBACK" 2>/dev/null
+    fi
+
+    prepare_links "$logdir"
+
+    # 根文件系统只读，/run 是 mountall(S03) 挂的 tmpfs
+    mkdir -p /run 2>/dev/null
+
+    # ★ 不用 start-stop-daemon：BusyBox 版的选项集与 Debian 版不同
+    #   （缺少 --retry 等），直接执行更可移植。
+    #   rsyslogd 默认自行后台化，并用 -i 写入 pidfile。
+    "$DAEMON" -f "$conf" -i "$PIDFILE"
+    rc=$?
+    if [ $rc -eq 0 ]; then
+        echo "starting rsyslogd... done (conf=$conf)"
+    else
+        echo "starting rsyslogd... failed"
+    fi
+    return $rc
+}
+
+do_stop() {
+    if [ -f "$PIDFILE" ]; then
+        p=$(cat "$PIDFILE" 2>/dev/null)
+        if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+            kill "$p" 2>/dev/null
+            i=0
+            while [ $i -lt 5 ] && kill -0 "$p" 2>/dev/null; do
+                sleep 1
+                i=$((i + 1))
+            done
+            if kill -0 "$p" 2>/dev/null; then
+                kill -9 "$p" 2>/dev/null
+            fi
+        fi
+        rm -f "$PIDFILE"
+        echo "stopping rsyslogd... done"
+    else
+        echo "stopping rsyslogd... not running"
+    fi
+    return 0
+}
+
+do_reload() {
+    if [ -f "$PIDFILE" ]; then
+        p=$(cat "$PIDFILE" 2>/dev/null)
+        if [ -n "$p" ]; then
+            kill -HUP "$p" 2>/dev/null
+        fi
+        echo "reloading rsyslogd... done"
+    fi
+    return 0
+}
+
+do_status() {
+    if [ -f "$PIDFILE" ]; then
+        local p
+        p=$(cat "$PIDFILE" 2>/dev/null)
+        if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+            echo "rsyslogd running (pid $p)"
+            return 0
+        fi
+    fi
+    echo "rsyslogd not running"
+    return 3
+}
+
+case "$1" in
+    start)
+        do_start
+        ;;
+    stop)
+        do_stop
+        ;;
+    restart)
+        do_stop
+        do_start
+        ;;
+    reload|force-reload)
+        do_reload
+        ;;
+    status)
+        do_status
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|reload|status}"
+        exit 1
+        ;;
+esac
+
+exit $?

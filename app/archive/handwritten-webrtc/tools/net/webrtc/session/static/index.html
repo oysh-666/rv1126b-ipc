@@ -1,0 +1,865 @@
+<!DOCTYPE html>
+<!--
+  index.html —— Chrome 测试页面（关卡 6 ⭐）
+
+  用法：
+    1. 板子上启动 cam_media --webrtc --webrtc-ip <板子IP> --webrtc-static <本目录>
+    2. Chrome 打开 http://<板子IP>:8000/
+    3. 点「开始」
+
+  ⚠️ 为什么必须用 HTTP 伺服而不是 file:// 打开：
+     file:// 协议下 fetch 受跨域限制（Origin 是 null），
+     而且 Chrome 对 file:// 的 WebRTC 权限更严。
+     用 HTTP 伺服就没这些问题 —— 这也是 cam_media 内置静态文件
+     服务的原因（省得另起 python -m http.server）。
+
+  ⚠️ 前提：Chrome 必须能访问到信令地址。
+     如果信令服务和板子在同一个 IP 上（它就是），直接打开即可。
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rv1126b WebRTC 测试</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, "Segoe UI", "Noto Sans CJK SC", "Microsoft YaHei",
+                 sans-serif;
+    margin: 0; padding: 20px;
+    background: #1a1a1f; color: #e0e0e6;
+  }
+  h1 { font-size: 19px; margin: 0 0 4px; }
+  .sub { color: #888; font-size: 13px; margin-bottom: 18px; }
+  button {
+    background: #0b62d0; color: #fff; border: 0; border-radius: 6px;
+    padding: 10px 22px; font-size: 15px; cursor: pointer; margin-right: 8px;
+  }
+  button:hover { background: #0a55b4; }
+  button:disabled { background: #444; cursor: default; color: #888; }
+  button.stop { background: #b33; }
+  button.stop:hover { background: #922; }
+
+  #wrap { display: flex; gap: 20px; flex-wrap: wrap; }
+  #left { flex: 1 1 560px; min-width: 320px; }
+  #right { flex: 1 1 420px; min-width: 300px; }
+
+  video {
+    width: 100%; background: #000; border-radius: 8px;
+    border: 1px solid #333; display: block;
+  }
+
+  .panel {
+    background: #24242c; border-radius: 8px; padding: 14px;
+    margin-top: 14px; border: 1px solid #333;
+  }
+  .panel h2 { font-size: 14px; margin: 0 0 10px; color: #9ab; font-weight: 600; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  td { padding: 3px 6px; border-bottom: 1px solid #2e2e38; }
+  td:first-child { color: #8a8a96; width: 46%; }
+  td:last-child { font-family: ui-monospace, Menlo, Consolas, monospace; }
+
+  .ok   { color: #4cc26c; font-weight: 600; }
+  .bad  { color: #e05555; font-weight: 600; }
+  .warn { color: #d9a441; font-weight: 600; }
+  .dim  { color: #777; }
+
+  pre {
+    background: #16161b; border: 1px solid #2e2e38; border-radius: 6px;
+    padding: 10px; font-size: 11.5px; line-height: 1.55;
+    overflow: auto; max-height: 320px; margin: 0;
+    font-family: ui-monospace, Menlo, Consolas, monospace;
+    white-space: pre-wrap; word-break: break-all;
+  }
+
+  #hint {
+    background: #2a2418; border-left: 3px solid #d9a441;
+    padding: 12px 14px; font-size: 13px; border-radius: 4px; margin: 14px 0;
+    line-height: 1.6;
+  }
+
+  .statgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 14px; font-size: 13px; }
+  .statgrid div:nth-child(odd) { color: #8a8a96; }
+</style>
+</head>
+<body>
+
+<h1>rv1126b WebRTC 测试</h1>
+<div class="sub">自研协议栈（关卡 6 ⭐）— 不依赖 MediaMTX / GStreamer</div>
+
+<button id="btnStart">开始</button>
+<button id="btnStop" class="stop" disabled>停止</button>
+
+<div id="hint">
+  点「开始」后，浏览器会：<br>
+  ① 生成 offer → POST 给设备 → 拿回 answer<br>
+  ② 校验 SDP 指纹 → DTLS 握手（设备是 server）<br>
+  ③ 开始接收 SRTP 加密的 H.264 码流<br>
+  <br>
+  <b>如果一直黑屏</b>，先看下面「统计」里的 <code>framesDecoded</code>：
+  非 0 说明码流到了但解码有问题；为 0 说明包没到（看 ICE/DTLS 状态）。
+</div>
+
+<div id="wrap">
+  <div id="left">
+    <video id="video" autoplay playsinline muted></video>
+    <!-- ★ 关卡 10：音频播放元素
+         ⚠️ 不用 muted —— 那样听不到声音（这是最朴素的错误）。
+         ⚠️ autoplay 需要浏览器允许：Chrome 对【无声音】的自动播放策略宽松，
+            但有声音的媒体需要用户交互。因为播放是【点「开始」之后】才发生的，
+            那次点击已满足要求。 -->
+    <audio id="audio" autoplay playsinline></audio>
+    <div class="panel">
+      <h2>连接状态</h2>
+      <table>
+        <tr><td>ICE connection</td><td id="stIce">—</td></tr>
+        <tr><td>ICE gathering</td><td id="stIceGather">—</td></tr>
+        <tr><td>DTLS / connection</td><td id="stConn">—</td></tr>
+        <tr><td>信令</td><td id="stSignal">—</td></tr>
+      </table>
+    </div>
+  </div>
+
+  <div id="right">
+    <div class="panel">
+      <h2>统计（每秒刷新）</h2>
+      <div class="statgrid" id="stats">
+        <div>framesDecoded</div><div id="sFrames">—</div>
+        <div>framesDropped</div><div id="sDropped">—</div>
+        <div>keyFramesDecoded</div><div id="sKey">—</div>
+        <div>packetsReceived</div><div id="sPkts">—</div>
+        <div>bytesReceived</div><div id="sBytes">—</div>
+        <div>NACK / PLI</div><div id="sNack">—</div>
+        <div>jitterBufferDelay</div><div id="sJb">—</div>
+        <div>码率</div><div id="sBitrate">—</div>
+        <div>★ 到达帧率</div><div id="sArrFps">—</div>
+        <div>★ 时间戳/真实</div><div id="sTsRatio">—</div>
+        <div>★ 帧间隔(中位/极差)</div><div id="sFrameGap">—</div>
+      </div>
+    </div>
+
+    <!-- ★★★ 关卡 10：音频统计
+         ⚠️ 单独一块（不与视频混在一起），理由见 startAudioStats 的说明。
+         ★ 判读顺序（照这个顺序看能最快定位问题）：
+             ① 有没有 audio track（看日志）
+             ② aClock 是不是 48000（不是→SDP rtpmap 写错）
+             ③ aPackets 在不在涨（不涨→包没到）
+             ④ aEnergy 在不在涨（不涨→到了但全是静音）
+             ⑤ aLevel 有没有起伏（说话时应该动） -->
+    <div class="panel">
+      <h2>音频统计（关卡 10）</h2>
+      <div class="statgrid">
+        <div>★ 瞬时电平</div><div id="aLevel">—</div>
+        <div>★ 累计能量(增量)</div><div id="aEnergy">—</div>
+        <div>★ 丢包隐藏(增量)</div><div id="aConceal">—</div>
+        <div>包数 / 字节</div><div id="aPackets">—</div>
+        <div>抖动缓冲</div><div id="aJitter">—</div>
+        <div>★ 时钟率</div><div id="aClock">—</div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>日志</h2>
+      <pre id="log">（未开始）</pre>
+    </div>
+
+    <div class="panel">
+      <h2>设备端状态（/api/webrtc/status）</h2>
+      <pre id="devStatus">（未查询）</pre>
+    </div>
+  </div>
+</div>
+
+<script>
+"use strict";
+
+// ==============================================================================
+//  元素
+// ==============================================================================
+const video      = document.getElementById('video');
+const audio      = document.getElementById('audio');   // ★ 关卡 10
+const btnStart   = document.getElementById('btnStart');
+const btnStop    = document.getElementById('btnStop');
+const logEl      = document.getElementById('log');
+const devStatusEl= document.getElementById('devStatus');
+
+let pc = null;
+let statsTimer = null;
+let audioStatsTimer = null;   // ★ 关卡 10：音频统计独立计时（见 startAudioStats）
+
+// ==============================================================================
+//  ★★★ 关卡 10：音频统计探针
+// ==============================================================================
+//
+// ★ 为什么要单独一个（不复用视频的 stats 循环）：
+//
+//   ⚠️⚠️ 视频的统计循环是**为视频设计的** —— 它算「帧率」
+//      （对 (framesDecoded+framesDropped) 做差分）。
+//      而音频的 `framesDecoded` 语义不同（是"音频帧"，每 20ms 一个），
+//      混在一起算会让两边都读不懂。
+//
+//   ★ 更重要的是：音频的问题表现为**完全不同的量**：
+//     · `audioLevel`      —— 到底有没有声音（0 = 静音/没收到）
+//     · `totalAudioEnergy`—— 累计能量，**单调递增才说明真的在放音**
+//     · `concealedSamples`—— 丢包隐藏补出的样本数（丢包的直接证据）
+//     · `jitterBufferDelay`—— 抖动缓冲延迟
+//
+//   ⚠️ 尤其 `totalAudioEnergy`：它是判断"设备到底发没发声音"的
+//      **唯一可靠指标**。只看"有没有 audio track"是不够的 ——
+//      track 存在但内容全是静音时，看起来一切正常却听不到任何东西。
+//
+// ==============================================================================
+function startAudioStats() {
+  if (null !== audioStatsTimer) return;
+
+  // 记录上一次的累计值（用于算增量 —— 累计值本身看不出"现在"）
+  let lastEnergy = null;
+  let lastConcealed = null;
+  let lastTs = null;
+
+  audioStatsTimer = setInterval(async () => {
+    if (!pc || pc.connectionState === 'closed') return;
+
+    try {
+      const stats = await pc.getStats();
+
+      // ★★★ 两趟遍历（顺序很重要）
+      //   第 1 趟：先把所有 `codec` 收成 map（用 codecId 作键）
+      //   第 2 趟：处理 inbound-rtp，此时查 map 一定命中
+      //
+      // ⚠️ 为什么不能一趟搞定：`getStats()` 的 forEach **顺序不保证**，
+      //    `codec` 那条可能排在 `inbound-rtp` 后面。
+      //    边遍历边查 → 偶发 undefined → **间歇性显示异常**，
+      //    这种"有时对有时错"的 bug 极难定位。
+      const codecMap = new Map();   // codecId -> clockRate
+      stats.forEach((r) => {
+        if (r.type === 'codec' && undefined !== r.clockRate) {
+          codecMap.set(r.id, r.clockRate);
+        }
+      });
+
+      stats.forEach((r) => {
+        // ★ 只认【入向】音频（我们是接收方）
+        if (r.type !== 'inbound-rtp') return;
+        if (r.kind !== 'audio' && r.mediaType !== 'audio') return;
+
+        const now = r.timestamp;
+
+        // ---- ① 有没有声音：audioLevel（0~1）----
+        // ⚠️ 它是【瞬时值】，某一刻为 0 不代表全程静音
+        //    （说话间隙本来就该是 0）
+        setText('aLevel', (undefined !== r.audioLevel)
+                          ? (r.audioLevel * 100).toFixed(1) + '%'
+                          : '—');
+
+        // ---- ② 累计能量（★ 单调递增 = 真的在放音）----
+        if (undefined !== r.totalAudioEnergy) {
+          const e = r.totalAudioEnergy;
+          let deltaTxt = '—';
+
+          if (null !== lastEnergy) {
+            // ★ 能量差（乘一个大数以显示为可读整数）
+            deltaTxt = ((e - lastEnergy) * 1e6).toFixed(0);
+          }
+          setText('aEnergy', e.toFixed(4) + '  (+' + deltaTxt + ')');
+          lastEnergy = e;
+        }
+
+        // ---- ③ 丢包隐藏（丢包的直接证据）----
+        if (undefined !== r.concealedSamples) {
+          let deltaTxt = '—';
+          if (null !== lastConcealed) {
+            deltaTxt = (r.concealedSamples - lastConcealed);
+          }
+          setText('aConceal', r.concealedSamples + '  (+' + deltaTxt + ')');
+          lastConcealed = r.concealedSamples;
+        }
+
+        // ---- ④ 收到多少包/字节 ----
+        setText('aPackets', (r.packetsReceived ?? '—') +
+                            '  /  ' + (r.bytesReceived ?? '—'));
+        setText('aJitter', (undefined !== r.jitterBufferDelay && r.jitterBufferEmittedCount)
+                           ? (1000 * r.jitterBufferDelay / r.jitterBufferEmittedCount).toFixed(1) + ' ms'
+                           : '—');
+
+        // ---- ⑤ 时钟率自检（★ 必须是 48000）----
+        //
+        // ⚠️⚠️ 这里踩过一个坑，记下来免得后人再踩：
+        //
+        //   `r.clockRate` 在 **Chrome 的音频 inbound-rtp 上是【不存在的】**！
+        //   （实测 `'clockRate' in r === false` —— 只有视频的 inbound-rtp
+        //     才有 clockRate = 90000）
+        //   → 于是这里永远显示 "—"，看起来像"探针坏了"，
+        //     而实际上**值就藏在 `codec` 那条 stats 里**。
+        //
+        //   ★ 正确取法：inbound-rtp.codecId → 找到那条 type === 'codec' 的
+        //     stats，它的 `clockRate` 才是真值（opus 应显示 48000）。
+        //
+        //   ⚠️ 关键点：**必须先收集所有 stats 再回填** ——
+        //      `codec` 那条可能在 `inbound-rtp` 【之后】才被 forEach 遍历到，
+        //      边遍历边查会偶发拿到 undefined（时序不确定 → 间歇性失败，
+        //      这类 bug 最难查）。所以下面用「先建 map，再查」两趟。
+        const codecRate = (r.codecId && codecMap.has(r.codecId))
+                          ? codecMap.get(r.codecId)
+                          : undefined;
+        const clockHz = (undefined !== r.clockRate) ? r.clockRate : codecRate;
+
+        if (undefined === clockHz) {
+          setText('aClock', '— (无法确定)');
+        } else {
+          // ★ 48000 = 正确。16000/8000 ⇒ SDP rtpmap 写错了：
+          //   时间戳增量（960）会与实际不符 → 抖动缓冲无限增长。
+          const ok = (48000 === clockHz);
+          setText('aClock', clockHz + ' Hz' + (ok ? ' ✅' : ' ❌ 应为 48000'));
+        }
+
+        lastTs = now;
+      });
+    } catch (e) {
+      // 静默 —— getStats 偶发失败不影响功能
+    }
+  }, 1000);
+
+  log('★ 音频统计探针已启动（每 1 秒刷新）', 'ok');
+}
+
+// ==============================================================================
+//  ★★★ 帧级探针 —— 直接看「每帧的时间戳 vs 到达时刻」
+// ==============================================================================
+//
+// ★ 为什么需要它（本次排障的教训）：
+//
+//   我连着提了三个理论（多会话冲突 / IDR 截断 / 时间戳漂移），全被数据否掉。
+//   根本原因是：**我们一直在看聚合数字，而聚合数字丢掉了时间轴信息**。
+//
+//   例：`framesDropped` 涨 = 有帧被丢，但看不出「哪一帧、为什么丢」。
+//
+//   ★ `requestVideoFrameCallback()` 能拿到【每一帧】：
+//     · presentationTime  —— 这帧什么时候被呈现
+//     · mediaTime         —— 这帧在【媒体时间轴】上的位置（决定性！）
+//     · 且只有【真的被解码呈现】的帧才会有回调
+//
+//   → 于是可以算：
+//       mediaTime 的推进速率 vs 真实时间推进速率
+//       若两者不匹配 → ★ 时间戳与真实时间脱节（这是可证伪的直接证据）
+//
+//   ⚠️ 注意：被丢弃的帧【不会】触发回调（这正是它的价值），
+//      所以「到达帧数」要看 getStats 的 framesDecoded+framesDropped。
+// ==============================================================================
+let frameProbe = {
+  samples: [],        // {rt: 真实毫秒, mt: mediaTime 秒, pt: presentationTime 秒}
+  running: false,
+};
+
+// ★ 到达帧率的状态（用于对 (解码+丢弃) 的累计值做差分）
+let probeLastFrames = 0;
+let probeLastRt = 0;
+
+function startFrameProbe() {
+  if (frameProbe.running) return;
+  if (typeof video.requestVideoFrameCallback !== 'function') {
+    log('⚠️ 浏览器不支持 requestVideoFrameCallback，帧探针未启动', 'warn');
+    return;
+  }
+  frameProbe.running = true;
+  frameProbe.samples = [];
+  log('★ 帧级探针已启动（记录每帧的 mediaTime 与到达时刻）', 'ok');
+
+  const onFrame = (now, meta) => {
+    frameProbe.samples.push({
+      rt: now,                                    // 真实时刻(ms)
+      mt: meta.mediaTime,                         // 媒体时间轴(秒)
+      pt: meta.presentationTime,                  // 呈现时刻(ms)
+      w: meta.width, h: meta.height,
+    });
+    // 只留最近 600 帧（约 20 秒），避免长跑吃内存
+    if (frameProbe.samples.length > 600) frameProbe.samples.shift();
+    video.requestVideoFrameCallback(onFrame);
+  };
+  video.requestVideoFrameCallback(onFrame);
+}
+
+/**
+ * 把探针样本汇总成「时间戳是否与真实时间脱节」的结论。
+ *
+ * ★ 核心算法：取首尾两个样本，比较
+ *     Δ媒体时间（mediaTime 之差）vs Δ真实时间（rt 之差）
+ *   · 两者相等 → 时间戳与真实同步 ✅
+ *   · 媒体时间走得【慢】 → 时间戳落后（我们声明得太多帧）
+ *   · 媒体时间走得【快】 → 时间戳超前
+ *
+ * 判据：比值 0.95~1.05 算正常；偏离超过 5% 就是真问题。
+ */
+function summarizeFrameProbe() {
+  const s = frameProbe.samples;
+  if (s.length < 30) return null;
+
+  const first = s[0], last = s[s.length - 1];
+  const dRt = (last.rt - first.rt) / 1000;        // 真实经过（秒）
+  const dMt = last.mt - first.mt;                 // 媒体时间经过（秒）
+  const medDt = [];                               // 相邻帧的媒体间隔
+  for (let i = 1; i < s.length; i++) medDt.push(s[i].mt - s[i - 1].mt);
+  medDt.sort((a, b) => a - b);
+
+  return {
+    n: s.length,
+    dRt: +dRt.toFixed(2),
+    dMt: +dMt.toFixed(2),
+    ratio: dMt > 0 ? +(dMt / dRt).toFixed(3) : null,   // ★ 关键比值
+    medIntervalMs: +(medDt[Math.floor(medDt.length / 2)] * 1000).toFixed(1),
+    minIntervalMs: +(medDt[0] * 1000).toFixed(1),
+    maxIntervalMs: +(medDt[medDt.length - 1] * 1000).toFixed(1),
+  };
+}
+
+// ==============================================================================
+//  码率测量 —— ★★ 滑动窗口（而不是"相邻两次采样之差"）
+// ==============================================================================
+//
+//  ⚠️⚠️ 为什么不能用"相邻两次采样之差"（1 秒窗口）：
+//
+//   我们 GOP = 30 帧 @30fps = **正好 1 秒**，而轮询周期也是 1 秒。
+//   两者几乎同周期 → **混叠**：采样点会停在 GOP 周期的同一相位上，
+//   于是读数看起来是"稳定"的，但**值本身严重偏离真实平均码率**：
+//     落在含 IDR 的窗口 → 偏高
+//     落在不含 IDR 的窗口 → 偏低
+//
+//   ★ 实测（板子，200ms 粒度）：
+//       含 IDR 窗口   287304 B/200ms
+//       不含 IDR 窗口 138305 B/200ms   ← 相差 2.08 倍
+//     推算 IDR ≈ 368KB，是 P 帧（≈23KB）的 **16 倍**。
+//
+//   ★ 解法：用一个比 GOP 长得多的窗口（5 秒 = 5 个 GOP）。
+//     这样窗口内**必然**包含整数个 IDR，突刺被均匀掉。
+//
+//   ★★ 残余误差的【物理公式】（实测与理论完全吻合）：
+//
+//       误差 = 窗口内"IDR 个数可能差 1" → 误差 = 一个 IDR 的【超额】/ 窗口总比特
+//
+//       一个 IDR 超额 = (368000 - 23000) × 8 = **2.76 Mbit**
+//       （IDR 比 P 帧多出来的那部分，实测数据）
+//
+//       | 窗口 | 窗口总比特 | 理论残余 | 实测 |
+//       |---|---|---|---|
+//       |  3s |  24.8 Mbit | 11.2% | — |
+//       | **5s** | **41.2 Mbit** | **6.7%** | **7%** ✅ |
+//       | 10s |  82.5 Mbit |  3.3% |  3% ✅ |
+//       | 20s | 165.0 Mbit |  1.7% | — |
+//
+//     ⚠️ 所以"窗口越长越准"是**物理必然**（误差 ∝ 1/窗口长度），
+//        代价是**响应变慢**（拥塞降码率后要等一个窗口才能看到）。
+//     → 选 **5 秒**：残余 6.7% 对"看码率大致对不对"够用；
+//       需要精确值时应看设备端 `bytes_sent` 差分，而不是页面读数。
+//
+//   ★ 为什么不用 EMA（指数滑动平均）：
+//     EMA 对突刺是**指数衰减**，永远有残留 —— 突刺会被"抹开"到
+//     后面很多个采样点，读数持续偏高。而**定长窗口**里 IDR 数量
+//     是确定的整数，偏差收敛得干净。
+//
+//   ★ 实现要点：存 (时刻, 字节数) 的历史点，丢掉窗口外的旧点。
+//     ★★ 基线必须取【最后一个 < cutoff 的点】而不是【第一个 >= cutoff】——
+//        后者会让实际窗口比 W 少一个采样周期，且配 `span >= W` 判据时
+//        **永远返回 null**（页面卡在"采样中…"）。这个坑我踩过。
+// ==============================================================================
+const BITRATE_WINDOW_MS = 5000;   // ★ 必须 >> GOP 周期(1s)，5 倍是安全余量
+const bitrateHistory = [];        // [{ t, bytes }]
+
+/**
+ * 把当前累计字节数记入历史，并返回滑动窗口平均码率（Mbps）。
+ * @param {number} nowMs     performance.now()
+ * @param {number} bytes     inbound.bytesReceived（累计值）
+ * @returns {number|null}    样本不足时返回 null（而不是给一个假的低值）
+ */
+function updateBitrate(nowMs, bytes) {
+  // ★ 防御：累计值回退（换会话/重连）→ 清空历史重新开始
+  const last = bitrateHistory[bitrateHistory.length - 1];
+  if (last && bytes < last.bytes) {
+    bitrateHistory.length = 0;
+  }
+
+  bitrateHistory.push({ t: nowMs, bytes: bytes });
+
+  // ---- 丢弃窗口外的旧点 ----
+  //
+  // ⚠️⚠️ 基线点怎么选，我第一版写错了，值得记下来：
+  //
+  //   我原本找"第一个 >= cutoff 的点"当基线 —— 那取到的是窗口【最新】的点，
+  //   实际窗口只有 4s 而不是 5s；更糟的是配 `minfrac=1.0` 时
+  //   **永远返回 null**（窗口永远差一点点），页面会一直显示"采样中…"。
+  //
+  //   ★ 正确做法：基线 = **最后一个 < cutoff 的点**。
+  //     这样实际窗口 = `W + 一个采样周期`，**必然 ≥ W**，判据才不会自相矛盾。
+  const cutoff = nowMs - BITRATE_WINDOW_MS;
+  let firstIn = 0;
+  while ((firstIn < bitrateHistory.length) &&
+         (bitrateHistory[firstIn].t < cutoff)) {
+    firstIn++;
+  }
+
+  // ★ 基线 = firstIn - 1（最后一个在窗口外的点）；丢掉它之前的
+  const baseIdx = Math.max(0, firstIn - 1);
+  if (baseIdx > 0) bitrateHistory.splice(0, baseIdx);
+
+  const base = bitrateHistory[0];
+  const span = (nowMs - base.t) / 1000;
+
+  // ★★ 样本不足时**返回 null**（让调用方显示"采样中…"），
+  //   而不是拿一个 1 秒的窗口当 5 秒用（那会又回到混叠）
+  if (span < BITRATE_WINDOW_MS / 1000) return null;
+
+  return ((bytes - base.bytes) * 8) / span / 1e6;
+}
+
+// ==============================================================================
+//  工具
+// ==============================================================================
+function log(msg, cls) {
+  const t = new Date().toISOString().substr(11, 12);
+  const span = cls ? `<span class="${cls}">${msg}</span>` : msg;
+  logEl.innerHTML += `[${t}] ${span}\n`;
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+function setText(id, text, cls) {
+  const el = document.getElementById(id);
+  el.textContent = text;
+  el.className = cls || '';
+}
+
+// ★ 信令地址：用当前页面的 host（因为页就是设备伺服出来的）
+//   这样不论从哪个 IP 打开都能工作，不用硬编码。
+const SIGNAL_URL = `${location.protocol}//${location.host}/api/webrtc/offer`;
+const STATUS_URL = `${location.protocol}//${location.host}/api/webrtc/status`;
+
+// ==============================================================================
+//  启动
+// ==============================================================================
+btnStart.addEventListener('click', async () => {
+  btnStart.disabled = true;
+  logEl.textContent = '';
+  log('开始…');
+
+  try {
+    // --------------------------------------------------------------------
+    // ① RTCPeerConnection
+    // --------------------------------------------------------------------
+    // ★ iceServers 留空：局域网直连，不需要 STUN/TURN 服务器。
+    //   设备会在 answer 里给 host candidate，浏览器直接连。
+    pc = new RTCPeerConnection({ iceServers: [] });
+
+    // ---- 事件：连接状态 ----
+    pc.addEventListener('iceconnectionstatechange', () => {
+      const st = pc.iceConnectionState;
+      const cls = (st === 'connected' || st === 'completed') ? 'ok'
+                : (st === 'failed' || st === 'disconnected') ? 'bad' : 'warn';
+      setText('stIce', st, cls);
+      log(`ICE connection: ${st}`, cls);
+    });
+
+    pc.addEventListener('icegatheringstatechange', () => {
+      setText('stIceGather', pc.iceGatheringState);
+      log(`ICE gathering: ${pc.iceGatheringState}`);
+    });
+
+    pc.addEventListener('connectionstatechange', () => {
+      const st = pc.connectionState;
+      const cls = (st === 'connected') ? 'ok'
+                : (st === 'failed' || st === 'closed') ? 'bad' : 'warn';
+      setText('stConn', st, cls);
+      log(`connectionState: ${st}`, cls);
+
+      // ★ 关键判据：连上了但没画面 → 通常是 SDP 字段或 SRTP 的问题
+      if (st === 'connected') {
+        log('★ 连接已建立 —— 等第一个关键帧（最多 1 秒，GOP=30）', 'ok');
+      }
+    });
+
+    // ---- 事件：拿到远端流 ----
+    //
+    // ★★ 关卡 10：音视频【分别】绑定到不同元素
+    //
+    // ⚠️ 为什么不能像以前那样一律 `video.srcObject = ev.streams[0]`：
+    //    那个 stream 里现在同时含 audio 和 video 两个 track。
+    //    绑到 <video> 上确实能出画面（浏览器会忽略视频元素里的音频轨），
+    //    但**声音不会播放** —— 因为 <video> 是被 muted 的，
+    //    而音频轨在它里面也被一起静音了。
+    //
+    //    ★ 正确做法：按 track.kind 分流 ——
+    //         video 轨 → <video>
+    //         audio 轨 → <audio>
+    //
+    // ⚠️ 注意要用 `new MediaStream([ev.track])` 而不是 ev.streams[0]：
+    //    ev.streams[0] 含【全部】轨，绑到任一个元素上都会把另一个也带进去。
+    //    只包当前这一个 track，才能真正分离。
+    pc.addEventListener('track', (ev) => {
+      log(`收到 track：kind=${ev.track.kind} id=${ev.track.id}`, 'ok');
+
+      if (ev.track.kind === 'audio') {
+        // ★ 单轨单独成一个流 —— 这样只有音频，不会把视频也拖进来
+        audio.srcObject = new MediaStream([ev.track]);
+        log('已绑定 audio track 到 <audio>（★ 应该能听到了）');
+
+        // ⚠️ 显式调 play()：autoplay 属性在某些浏览器下
+        //    不会因为 "srcObject 后设置" 而自动触发。
+        //    ⚠️ 它返回 Promise，可能被自动播放策略拒绝 ——
+        //       这里必须 catch，否则会产生未处理的 rejection
+        //       （在控制台报红，容易被误认为功能坏了）。
+        audio.play()
+          .then(() => log('▶️ 音频开始播放'))
+          .catch((e) => log(`⚠️ 音频播放被拒绝：${e.message}（点页面任意处再试）`, 'warn'));
+
+        startAudioStats();      // ★ 音频统计探针
+      } else if (ev.track.kind === 'video') {
+        video.srcObject = new MediaStream([ev.track]);
+        log('已绑定 video track 到 <video>');
+        startFrameProbe();      // ★ 启动帧级探针
+      }
+    });
+
+    // --------------------------------------------------------------------
+    // ② 加 recvonly 的 video + audio transceiver（★ 关卡 10 加音频）
+    // --------------------------------------------------------------------
+    // ★ 为什么用 recvonly：我们只看/只听，不推摄像头也不推麦克风。
+    //   这会让 offer 里出现 m=video / m=audio 且 direction=recvonly，
+    //   设备的 answer 回 sendonly —— 语义正好对上。
+    //
+    // ⚠️⚠️ 顺序有讲究：**audio 必须先加**。
+    //    因为 Chrome 给 m= 段分配 mid 是按添加顺序编号的
+    //    （audio=0, video=1），而设备端 answer 里的
+    //    `a=group:BUNDLE 0 1` 必须与 offer 的 mid 顺序一致。
+    //    ★ 反过来加也能工作（设备端是按 offer 里的 mid 回显的），
+    //      但保持与"Chrome 默认行为"一致能减少变量 ——
+    //      调试时少一个"顺序"维度要考虑。
+    //
+    // ⚠️ 音频这里加的是**收**（recvonly）：设备的麦克风 → 浏览器。
+    //    将来做"对讲"时改成 sendrecv 并给设备端加解码/播放路径。
+    pc.addTransceiver('audio', { direction: 'recvonly' });
+    log('已加 audio transceiver（recvonly）');
+
+    pc.addTransceiver('video', { direction: 'recvonly' });
+    log('已加 video transceiver（recvonly）');
+
+    // --------------------------------------------------------------------
+    // ③ 生成 offer
+    // --------------------------------------------------------------------
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    log(`offer 已生成（${offer.sdp.length} 字节）`);
+
+    // ★ 等 ICE 收集完成 —— 否则 candidate 不全，设备可能连不上我们。
+    //   但也不能无限等（有些环境永远到不了 complete）。
+    await waitIceGathering(pc, 2000);
+    log(`ICE 收集结束（state=${pc.iceGatheringState}）`);
+
+    // --------------------------------------------------------------------
+    // ④ POST offer（★ 用 localDescription，不是第 ③ 步的 offer 变量）
+    // --------------------------------------------------------------------
+    // ⚠️ 必须用 pc.localDescription：它是"包含已收集 candidate 的完整版"。
+    //    直接用 createOffer() 的返回值会缺 candidate。
+    const finalOffer = pc.localDescription.sdp;
+    log(`发送 offer（${finalOffer.length} 字节，含 candidate）`);
+
+    const resp = await fetch(SIGNAL_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sdp: finalOffer }),
+    });
+
+    const text = await resp.text();
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch (e) {
+      throw new Error(`响应不是 JSON（HTTP ${resp.status}）：${text.slice(0, 200)}`);
+    }
+
+    if (!data.ok) {
+      throw new Error(`设备报错：${data.error}`);
+    }
+
+    log(`收到 answer（${data.sdp.length} 字节）`, 'ok');
+    setText('stSignal', 'OK', 'ok');
+
+    // --------------------------------------------------------------------
+    // ⑤ setRemoteDescription
+    // --------------------------------------------------------------------
+    // ★ 这一步是"answer 是否合法"的判据：
+    //   字段缺失/格式错/指纹格式不对 → 这里会抛 InvalidSdpError
+    await pc.setRemoteDescription({ type: 'answer', sdp: data.sdp });
+    log('setRemoteDescription 成功 ★（answer 被 Chrome 接受了）', 'ok');
+
+    // --------------------------------------------------------------------
+    // ⑥ 开统计轮询
+    // --------------------------------------------------------------------
+    statsTimer = setInterval(pollStats, 1000);
+    btnStop.disabled = false;
+
+  } catch (e) {
+    log(`❌ ${e.message}`, 'bad');
+    console.error(e);
+    setText('stSignal', 'FAILED', 'bad');
+    btnStart.disabled = false;
+    if (pc) { pc.close(); pc = null; }
+  }
+});
+
+// ==============================================================================
+//  停止
+// ==============================================================================
+btnStop.addEventListener('click', () => {
+  stopAll();
+  log('已停止');
+});
+
+function stopAll() {
+  if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
+  // ★ 关卡 10：音频统计也要停掉 —— 忘了它会让时间器泄漏，
+  //   下次点「开始」时变成两个计时器同时刷（数值闪烁、难读数）。
+  if (audioStatsTimer) { clearInterval(audioStatsTimer); audioStatsTimer = null; }
+  if (pc) { pc.close(); pc = null; }
+  video.srcObject = null;
+  btnStart.disabled = false;
+  btnStop.disabled = true;
+  setText('stIce', '—'); setText('stConn', '—');
+  setText('stSignal', '—'); setText('stIceGather', '—');
+}
+
+// ==============================================================================
+//  等 ICE 收集完成（带超时）
+// ==============================================================================
+function waitIceGathering(pc, timeoutMs) {
+  return new Promise((resolve) => {
+    // ★ 两种都要处理：可能已经完成，也可能马上完成
+    if (pc.iceGatheringState === 'complete') { resolve(); return; }
+
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      pc.removeEventListener('icegatheringstatechange', onChange);
+      clearTimeout(timer);
+      resolve();
+    };
+
+    const onChange = () => {
+      if (pc.iceGatheringState === 'complete') finish();
+    };
+
+    pc.addEventListener('icegatheringstatechange', onChange);
+
+    // ★ 超时也算完成 —— 有 host candidate 就够局域网用了
+    const timer = setTimeout(finish, timeoutMs);
+  });
+}
+
+// ==============================================================================
+//  统计
+// ==============================================================================
+async function pollStats() {
+  if (!pc) return;
+
+  try {
+    const report = await pc.getStats();
+    let inbound = null;
+    let remoteInbound = null;
+
+    report.forEach((s) => {
+      if (s.type === 'inbound-rtp' && s.kind === 'video') inbound = s;
+      if (s.type === 'remote-inbound-rtp' && s.kind === 'video') remoteInbound = s;
+    });
+
+    if (!inbound) {
+      setText('sFrames', '（还没有 inbound-rtp）', 'dim');
+      return;
+    }
+
+    setText('sFrames',  String(inbound.framesDecoded ?? '—'),
+            (inbound.framesDecoded > 0) ? 'ok' : 'warn');
+    setText('sDropped', String(inbound.framesDropped ?? '—'));
+    setText('sKey',     String(inbound.keyFramesDecoded ?? '—'));
+    setText('sPkts',    String(inbound.packetsReceived ?? '—'));
+    setText('sBytes',   String(inbound.bytesReceived ?? '—'));
+
+    // ---- NACK / PLI ----
+    const nack = inbound.nackCount ?? 0;
+    const pli  = inbound.pliCount ?? 0;
+    setText('sNack', `${nack} / ${pli}`);
+
+    // ---- jitter buffer ----
+    if (inbound.jitterBufferDelay != null && inbound.jitterBufferEmittedCount > 0) {
+      const jbMs = (inbound.jitterBufferDelay / inbound.jitterBufferEmittedCount) * 1000;
+      setText('sJb', `${jbMs.toFixed(1)} ms`);
+    } else {
+      setText('sJb', '—');
+    }
+
+    // ---- ★ 帧级探针：到达帧率 / 时间戳同步性 / 帧间隔 ----
+    {
+      // ★ 到达帧率 = (解码数 + 丢弃数) 的增速。
+      //   ⚠️ 为什么不能只看 framesDecoded：
+      //     它只统计【成功解码】的，而故障时大量帧被丢，
+      //     framesDecoded 会远低于真实到达量，把「帧都到了」误判成「帧没到」。
+      const totalFrames = (inbound.framesDecoded ?? 0) + (inbound.framesDropped ?? 0);
+      const nowMs = performance.now();
+      let arrivalFps = 0;
+      if (probeLastRt > 0 && totalFrames > probeLastFrames) {
+        arrivalFps = (totalFrames - probeLastFrames) / ((nowMs - probeLastRt) / 1000);
+      }
+      probeLastFrames = totalFrames;
+      probeLastRt = nowMs;
+
+      if (arrivalFps > 0) {
+        setText('sArrFps', `${arrivalFps.toFixed(1)} fps`,
+                arrivalFps >= 25 ? 'ok' : 'warn');
+      } else {
+        setText('sArrFps', '采样中…', 'dim');
+      }
+
+      const fp = summarizeFrameProbe();
+      if (fp && fp.ratio !== null) {
+        const ok = fp.ratio > 0.95 && fp.ratio < 1.05;
+        setText('sTsRatio', `${fp.ratio.toFixed(3)}`,
+                ok ? 'ok' : 'warn');
+        setText('sFrameGap',
+                `${fp.medIntervalMs}ms / ${fp.minIntervalMs}~${fp.maxIntervalMs}ms`);
+      } else {
+        setText('sTsRatio', '采样中…', 'dim');
+        setText('sFrameGap', '采样中…', 'dim');
+      }
+    }
+
+    // ---- 码率（★★ 5 秒滑动窗口 —— 消除 GOP 混叠，见上方长注释）----
+    const mbps = updateBitrate(performance.now(), inbound.bytesReceived ?? 0);
+
+    if (mbps == null) {
+      setText('sBitrate', '采样中…', 'dim');
+    } else {
+      setText('sBitrate', `${mbps.toFixed(2)} Mbps`);
+    }
+
+    // ★ 关键诊断：连上了但 framesDecoded 一直是 0
+    if (pc.connectionState === 'connected' &&
+        inbound.framesDecoded === 0 &&
+        inbound.packetsReceived > 0) {
+      log('⚠️ 收到包但解不出帧 —— 检查 PT / profile-level-id / 参数集', 'warn');
+    }
+
+  } catch (e) {
+    // getStats 在连接关闭时会抛，忽略
+  }
+
+  // ---- 顺便查设备端状态 ----
+  try {
+    const r = await fetch(STATUS_URL);
+    const d = await r.json();
+    devStatusEl.textContent =
+      `state: ${d.state}\n` +
+      JSON.stringify(d.stats, null, 2);
+  } catch (e) {
+    devStatusEl.textContent = `（查询失败：${e.message}）`;
+  }
+}
+</script>
+</body>
+</html>

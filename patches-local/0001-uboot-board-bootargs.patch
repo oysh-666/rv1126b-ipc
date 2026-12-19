@@ -1,0 +1,66 @@
+diff --git a/arch/arm/mach-rockchip/board.c b/arch/arm/mach-rockchip/board.c
+index cd0ec30..73b4e52 100644
+--- a/arch/arm/mach-rockchip/board.c
++++ b/arch/arm/mach-rockchip/board.c
+@@ -1449,7 +1449,18 @@ static void bootargs_add_dtb_dtbo(void *fdt, bool verbose)
+ #ifdef CONFIG_ANDROID_AB
+ 		env_update_filter("bootargs", bootargs, "root=");
+ #else
+-		env_update("bootargs", bootargs);
++		/*
++		 * 手写 A/B（无 CONFIG_ANDROID_AB）：
++		 * fit.c 的 rk_get_boot_slot 已按槽位设好 "root=PARTLABEL=rootfs_<slot>"。
++		 * dts 里的 root= 固定指向 rootfs_a（PARTUUID），必须过滤掉，否则会覆盖
++		 * 我们按槽位选好的 root=。用 strstr 判断（env_exist 需完整 token 匹配，
++		 * 匹配不到带槽位后缀的值）。
++		 */
++		if (env_get("bootargs") &&
++		    strstr(env_get("bootargs"), "root=PARTLABEL=rootfs_"))
++			env_update_filter("bootargs", bootargs, "root=");
++		else
++			env_update("bootargs", bootargs);
+ #endif
+ 	}
+ }
+@@ -1495,6 +1506,41 @@ char *board_fdt_chosen_bootargs(void *fdt)
+ 	if (verbose)
+ 		printf("## bootargs(merged): %s\n\n", bootargs);
+ 
++	/* ★ 调试：无条件打印 board_fdt_chosen_bootargs 最终返回值 */
++	printf("## BFCBA: board_fdt_chosen_bootargs called, final bootargs=[%s]\n", bootargs);
++
++	/*
++	 * 手写 A/B 修复：确保把最终 bootargs（含 root=PARTLABEL=rootfs_<slot>）
++	 * 写进内核实际使用的 fdt /chosen/bootargs。fdt_chosen 的写入在某些
++	 * 流程下可能没作用到内核实际加载的 fdt，这里双保险主动写一次。
++	 * 若 fdt 空间不足（bootargs 变长），先扩容再写。
++	 */
++	if (fdt) {
++		int chosen_noffset = fdt_find_or_add_subnode(fdt, 0, "chosen");
++		if (chosen_noffset >= 0) {
++			int len_needed = strlen(bootargs) + 1;
++			int ab_err = fdt_setprop(fdt, chosen_noffset, "bootargs",
++						 bootargs, len_needed);
++			if (ab_err == -FDT_ERR_NOSPACE) {
++				/* 空间不足：复制并扩容后重试 */
++				int new_size = fdt_totalsize(fdt) + 1024;
++				void *new_fdt = malloc(new_size);
++				printf("## BFCBA: NOSPACE, expand fdt to %d\n", new_size);
++				if (new_fdt) {
++					if (!fdt_open_into(fdt, new_fdt, new_size)) {
++						fdt = new_fdt;
++						chosen_noffset = fdt_find_or_add_subnode(fdt, 0, "chosen");
++						ab_err = fdt_setprop(fdt, chosen_noffset, "bootargs",
++								     bootargs, len_needed);
++					} else {
++						free(new_fdt);
++					}
++				}
++			}
++			printf("## BFCBA: fdt_setprop bootargs err=%d\n", ab_err);
++		}
++	}
++
+ 	return (char *)bootargs;
+ }
+ 

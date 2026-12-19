@@ -1,0 +1,84 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          core
+# Required-Start:    mountall userdata
+# Required-Stop:
+# Default-Start:     S
+# Default-Stop:      0 1 6
+# Short-Description: Enable core dumps into /userdata/log/core
+# Description:       Core dumps are piped to /usr/share/cam/core-handler.sh,
+#                    which writes them to eMMC (/userdata) and keeps the
+#                    newest N files.
+### END INIT INFO
+#
+# ==============================================================================
+# core —— 让进程崩溃时的 core 文件落到 eMMC（/userdata/log/core）
+# ==============================================================================
+#
+# 为什么用 pipe 模式（core_pattern = "|handler ..."）而不是直接写路径：
+#   1) 直接路径模式 /proc/sys/kernel/core_pattern=/userdata/... 是
+#      "文件名模板"，每次崩溃都会新生成/覆盖一个文件，不会清理旧文件；
+#      而 media_main 崩溃时 cam_mgr 会持续重启（实测约 5 秒一次），
+#      不清理会很快写满 /userdata（6.3GB）。
+#   2) pipe 模式由 handler 自己决定路径并保留最近 KEEP 份，磁盘占用有上界；
+#      同时 /userdata 未挂载时 handler 可以安全丢弃而不是让内核写失败。
+#   3) 内核在 pipe 模式下不使用 RLIMIT_CORE 的文件大小限制（见
+#      fs/coredump.c: ispipe 分支），所以无需依赖 ulimit -c；
+#      但脚本里仍然设了 ulimit -c unlimited，避免以后改回直接路径时失效。
+#
+# 启动顺序：userdata(S09) -> sdcard(S10) -> syslog(S11) -> core(S12)
+#   必须在 /userdata 挂载之后，因为 core 目录和 handler 输出都在 /userdata 上；
+#   在 cam_app(S92) 应用启动之前，保证第一次崩溃就能抓到 core。
+# ==============================================================================
+
+CORE_DIR=/userdata/log/core
+HANDLER=/usr/share/cam/core-handler.sh
+PATTERN="|$HANDLER %e %p %t"
+
+log()
+{
+    echo "core: $*"
+}
+
+do_start()
+{
+    mkdir -p "$CORE_DIR" 2>/dev/null
+
+    if [ ! -x "$HANDLER" ]; then
+        log "$HANDLER not found or not executable, core dump disabled"
+        return 1
+    fi
+
+    if echo "$PATTERN" > /proc/sys/kernel/core_pattern; then
+        log "core_pattern=$PATTERN"
+    else
+        log "failed to set core_pattern (ro /proc?)"
+        return 1
+    fi
+
+    return 0
+}
+
+do_stop()
+{
+    echo "core" > /proc/sys/kernel/core_pattern 2>/dev/null || true
+    return 0
+}
+
+case "$1" in
+    start)
+        do_start
+        ;;
+    stop)
+        do_stop
+        ;;
+    status)
+        echo "core_pattern=$(cat /proc/sys/kernel/core_pattern 2>/dev/null)"
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|status}"
+        exit 1
+        ;;
+esac
+
+exit $?

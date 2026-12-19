@@ -1,0 +1,183 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          cam_app
+# Required-Start:    mountall userdata
+# Required-Stop:
+# Default-Start:     S
+# Default-Stop:
+# Short-Description: Start the camera application supervisor (cam_mgr)
+# Description:       /userdata 上的摄像头应用由 cam_mgr 统一拉起并看护。
+### END INIT INFO
+#
+# ==============================================================================
+# cam_app —— 摄像头应用的开机自启入口
+# ==============================================================================
+#
+# 为什么开机只启动 cam_mgr，而不是分别启动 media_main / ota_main
+# ---------------------------------------------------------------
+# 板子上要跑的东西不止一个，而且各自有"什么时候该跑"的规则：
+#   · media_main  常驻，崩了要拉起来 —— 靠 SIGCHLD + 心跳判定
+#   · ota_main    开机跑一次（产品模式：查 ota.conf，有升级就升，成功重启）
+#                 另外在"新槽位需要确认"时还要跑一次 confirm
+# 如果 init 自己去起这些进程，规则就散落在两处：
+#   · init 起 media_main 后就不管了，崩了没人知道
+#   · init 起 ota_main 会和 cam_mgr 的 confirm 抢同一把锁（ota_main 用
+#     flock 保证单实例），谁先抢到谁生效 —— 这种时序竞争最难排查
+# ⇒ 所以 init 只负责"让应用框架活起来"，由 cam_mgr 决定起谁、起几次、何时重启。
+#
+# 为什么要 setsid
+# ---------------------------------------------------------------
+# rcS 结束后 init 会收掉这一批 shell 的会话；cam_mgr 要活到设备关机，
+# 必须脱离 rcS 的会话与终端（否则 SIGHUP 一来它就跟着死了）。
+# 同时把 stdio 重定向到日志：否则它会一直占着 init 的 fd。
+#
+# 为什么容忍二进制不存在
+# ---------------------------------------------------------------
+# cam_mgr / media_main / ota_main 都在 **/userdata**（可写分区），
+# 不是随 rootfs 走。所以会遇到"rootfs 升级完成但应用还没部署"的中间状态。
+# 那种情况下报一行日志退出即可 —— 不能让 init 卡住或反复重试。
+#
+# 为什么不做长等待、也不重试
+# ---------------------------------------------------------------
+# 开机阶段多等一秒，用户就多等一秒。这里只做一次**很短**的有界检查，
+# 目的仅是区分"起来了"和"秒退（比如缺库）"，不做完整自检 ——
+# 完整自检要等心跳超时（秒级），那是 cam_mgr 自己的日志与周期状态行该干的事。
+#
+# 为什么不需要 LD_LIBRARY_PATH
+# ---------------------------------------------------------------
+# cam_mgr 只依赖 libc（实测 readelf -d 只有 libc / ld-linux），
+# 这样它才能在"其它运行时还没准备好"的时候被启动。
+# 需要额外库的进程由 cam_mgr 通过各自的启动脚本设置环境后拉起：
+#   media_main 走 /userdata/mgr/start_media_main.sh（内部设 LD_LIBRARY_PATH）
+#   ota_main   依赖 libcurl/libssl，这些已随 rootfs 装在 /usr/lib
+# ==============================================================================
+
+BIN=/userdata/cam_mgr
+CONF=/userdata/mgr/mgr.conf
+LOG_DIR=/userdata/log
+
+# ★★ 2026-11-15：cam_mgr / media_main 现在**随固件装在 /usr/bin**。
+#
+#   以前只认 /userdata/cam_mgr，而 /userdata 刷机时被格式化 ⇒
+#   烧完固件后本脚本只会打一行 "not deployed yet" 就退出，设备不工作。
+#   那不是一个"未部署"的正常状态，而是固件不完整。
+#
+#   /userdata 那份仍然支持（优先级更高）—— 开发时推一个二进制
+#   就能试，不必刷固件。两条路径都留，但 rootfs 是基线。
+if [ -x /userdata/cam_mgr ]; then
+    BIN=/userdata/cam_mgr
+elif [ -x /usr/bin/cam_mgr ]; then
+    BIN=/usr/bin/cam_mgr
+else
+    BIN=/userdata/cam_mgr      # 两者都没有时用这个路径去报错，日志更清楚
+fi
+
+# 最多检查几次、每次间隔几秒（合计上限 = 次数 × 间隔）
+CHECK_TIMES=2
+CHECK_INTERVAL=1
+
+log()
+{
+    echo "cam_app: $*"
+    if command -v logger > /dev/null 2>&1; then
+        logger -t cam_app -p local0.notice "$*" 2>/dev/null || true
+    fi
+}
+
+start()
+{
+    if pidof cam_mgr > /dev/null 2>&1; then
+        log "cam_mgr already running (pid $(pidof cam_mgr))"
+        return 0
+    fi
+
+    if [ ! -x "$BIN" ]; then
+        log "$BIN not deployed yet, skip (nothing to supervise)"
+        return 0
+    fi
+
+    mkdir -p "$LOG_DIR"
+
+    # rsyslogd 正常由 S11syslog 启动；若被停掉则尝试重新拉起，
+    # 否则应用的 syslog() 会静默丢弃消息。
+    if ! pidof rsyslogd > /dev/null 2>&1 && [ -x /etc/init.d/syslog ]; then
+        /etc/init.d/syslog start > /dev/null 2>&1 || true
+    fi
+
+    # core dump：pipe 模式（core_pattern=|handler）不受 RLIMIT_CORE 限制，
+    # 但这里仍显式放开，避免以后改回直接路径模式时忘记设置。
+    ulimit -c unlimited 2>/dev/null || true
+
+    # --conf 指向 /userdata/mgr/mgr.conf。文件不存在不算错误：
+    # cam_mgr 内置了全部默认值（含"开机跑一次 ota_main"），
+    # mgr.conf 只是现场调参用的覆盖层。
+    #
+    # stderr 由 cam_mgr 内部 cam_log_capture_stdio() 捕获并送入 syslog，
+    # 不再重定向到 cam_mgr.out。
+    setsid "$BIN" --conf "$CONF" < /dev/null > /dev/null 2>&1 &
+
+    i=0
+    while [ "$i" -lt "$CHECK_TIMES" ]; do
+        if pidof cam_mgr > /dev/null 2>&1; then
+            log "cam_mgr started (pid $(pidof cam_mgr))"
+            return 0
+        fi
+        i=$((i + 1))
+        sleep "$CHECK_INTERVAL"
+    done
+
+    log "cam_mgr did NOT come up; see /userdata/log/debug.log"
+    return 1
+}
+
+stop()
+{
+    # ★ 只停 cam_mgr，不主动杀 media_main / ota_main：
+    #   · media_main 是 cam_mgr 的"被看护对象"，正常退出时它刻意留着
+    #     （监控进程重启不该打断视频），关机时由内核统一收尾
+    #   · ota_main 可能正在写 boot/rootfs，中途杀掉比让它跑完更危险
+    for p in $(pidof cam_mgr); do
+        log "stopping cam_mgr (pid $p)"
+        kill "$p"
+    done
+
+    return 0
+}
+
+status()
+{
+    if pidof cam_mgr > /dev/null 2>&1; then
+        log "cam_mgr running (pid $(pidof cam_mgr))"
+        return 0
+    fi
+
+    log "cam_mgr not running"
+    return 3
+}
+
+case "$1" in
+    start)
+        start
+        ;;
+
+    stop)
+        stop
+        ;;
+
+    restart)
+        stop
+        sleep "$CHECK_INTERVAL"
+        start
+        ;;
+
+    status)
+        status
+        ;;
+
+    *)
+        echo "Usage: $0 {start|stop|restart|status}"
+        exit 1
+        ;;
+esac
+
+exit $?

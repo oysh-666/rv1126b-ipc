@@ -1,0 +1,150 @@
+# ============ 密钥（绝对不提交）============
+*.pem
+*.der
+*.key
+*.p12
+*_rsa
+id_rsa*
+secret*
+credential*
+
+# ============ Yocto 构建产物 ============
+build/tmp/
+build/sstate-cache/
+build/downloads/
+build/cache/
+build/buildhistory/
+# poky 自动生成的（不进 git）
+build/conf/conf-notes.txt
+build/conf/conf-summary.txt
+build/conf/templateconf.cfg
+build/.vscode/
+build/workspace/
+
+# ============ 源码（体积大，独立上游）============
+sources/
+layers/meta-rockchip/
+device/
+
+# ============ 固件与镜像 ============
+*.img
+*.bin
+*.tar.gz
+*.zip
+rockdev/
+
+# ============ 测试数据 ============
+*.h264
+*.h265
+*.yuv
+*.mp4
+*.pcm
+*.wav
+
+# ============ 构建产物 ============
+app/build/
+*.o
+*.a
+*.so
+*.so.*
+CMakeCache.txt
+CMakeFiles/
+
+# ============ 编辑器 ============
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+# ============ IDE 索引（由 make compile_commands 生成）============
+# ★ 它是生成物且与 Makefile 强绑定：提交上去只会在别人机器上指向
+#   不存在的头文件路径，反而误导编辑器。需要时跑 make compile_commands。
+compile_commands.json
+
+# ============ 本地构建产物 / 二进制（不入库）============
+# out/ 是 Yocto 导出的镜像（Image / update.img，109MB）
+/out/
+# capture_test 是临时抓图程序（二进制）
+/capture_test
+
+# ============ vendored 第三方库的构建产物 ============
+# ★ 源码进仓库，产物不进：.a/.o 是平台相关二进制，能从源码重建，
+#   且会让 git diff / 全文搜索充满噪声。
+#   重建：sh app/tools/build_speexdsp.sh
+app/third_party/speexdsp-build/
+
+# ============ vendored GStreamer 编译期依赖（例外：.so 要进仓库）============
+# ★★ 为什么这里要打破上面的 *.so 规则：
+#
+#   上面的 *.so 忽略是给"构建产物"用的。而 gst-sysroot 里的 .so
+#   **不是产物** —— 我们没有 GStreamer 源码，也重建不了，
+#   它就是源材料（预编译头 + 库），必须进仓库，
+#   否则换台机器就编不了（正是 vendored 要解决的问题）。
+#
+#   来源与重建：bash app/tools/sync_gst_sysroot.sh
+#   完整性校验：bash app/tools/sync_gst_sysroot.sh --check
+#
+# ⚠️ 规则顺序有意义：gitignore 后面的规则覆盖前面的，
+#    所以这两条否定必须写在 *.so / *.so.* 之后。
+!app/third_party/gst-sysroot/usr/lib/*.so
+!app/third_party/gst-sysroot/usr/lib/*.so.*
+
+# ============ vendored GStreamer 运行期插件（例外：.so 要进仓库）============
+# ★★ 与 gst-sysroot 理由相同，但是**另一套东西**，不能互相替代：
+#
+#     编译期  gst-sysroot   libgstwebrtc-1.0.so 等 20 个 —— 只要符号表
+#     运行期  gst-runtime   webrtcbin/nice/opus 等 21 个插件 —— 元素在这里
+#
+#   ⇒ 缺编译期库 = 链接不过（报错明确）
+#     缺运行期插件 = 编译链接全过、运行时 factory_make 返回 NULL（报错很远）
+#
+#   来源与重建：bash app/tools/sync_gst_runtime.sh
+#   完整性校验：bash app/tools/sync_gst_runtime.sh --check
+!app/third_party/gst-runtime/lib/*.so
+!app/third_party/gst-runtime/lib/*.so.*
+!app/third_party/gst-runtime/gstreamer-1.0/*.so
+# ★ bin/ 下的 gst-inspect-1.0 等是 ELF 可执行文件，不受 *.so 规则影响，
+#   但会被 "*.bin" / 其他规则误伤的话在这里放开（当前不需要）
+# ★ libexec/gst-plugin-scanner 同理
+
+# ============ vendored 第三方预编译库（例外：.so 要进仓库）============
+# ★ 与上面的 gst-sysroot / gst-runtime 同理：这些 .so 是“源材料”，不是
+#   本地构建产物。它们与固件 rootfs 里的运行库保持同一版本，构建时不再
+#   访问项目外的 SDK / Yocto 构建目录。
+# ★ 来源、版本和许可证见 app/third_party/README.md。
+# ⚠️ 规则顺序有意义：必须写在 *.so / *.so.* 之后才生效。
+!app/third_party/rockchip_mpp/lib/*.so
+!app/third_party/rockchip_mpp/lib/*.so.*
+!app/third_party/rockchip_rkaiq/lib/*.so
+!app/third_party/rockchip_rkaiq/lib/*.so.*
+!app/third_party/ffmpeg/lib/*.so
+!app/third_party/ffmpeg/lib/*.so.*
+!app/third_party/rockchip_rga/lib/*.so
+!app/third_party/rockchip_rga/lib/*.so.*
+!app/third_party/curl/lib/*.so
+!app/third_party/curl/lib/*.so.*
+!app/third_party/bzip2/lib/*.so
+!app/third_party/bzip2/lib/*.so.*
+!app/third_party/opus/lib/*.so
+!app/third_party/opus/lib/*.so.*
+!app/third_party/alsa/lib/*.so
+!app/third_party/alsa/lib/*.so.*
+!app/third_party/openssl/lib/*.so
+!app/third_party/openssl/lib/*.so.*
+# Rockchip 运行时/算法库（许可证见各自目录，公开分发前请确认）
+!app/third_party/rockchip_md/lib/*.so
+!app/third_party/rockchip_md/lib/*.so.*
+!app/third_party/rockchip_rknn/lib/*.so
+!app/third_party/rockchip_rknn/lib/*.so.*
+
+# SpeexDSP 的 autotools 生成缓存（由 configure 重建，不入库）
+app/third_party/speexdsp/autom4te.cache/
+
+# ============ 发布前清理：日志 / 生成物 / 本地模型 ============
+*.log
+__pycache__/
+*.pyc
+build/conf/local.conf.bak-*
+# YOLOv8 派生的 RKNN 模型不随公开仓库分发（许可证待确认）
+/app/models/*.rknn

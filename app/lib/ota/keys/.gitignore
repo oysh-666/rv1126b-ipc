@@ -1,0 +1,3 @@
+lib/ota/keys/*.pem
+lib/ota/keys/*.der
+lib/ota/keys/.ota_key_body.tmp
