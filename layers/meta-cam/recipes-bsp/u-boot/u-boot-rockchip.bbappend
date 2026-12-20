@@ -70,6 +70,21 @@ RK_SOC_FAMILY = "rv1126b"
 # 用 do_configure:prepend()（shell 任务，且在 do_compile 之前执行）
 do_configure:prepend() {
     ln -sfn ${TOPDIR}/../sources/rkbin ${WORKDIR}/rkbin
+
+    # NOTE: do NOT enable CONFIG_SPL_OPTEE on ARM64:
+    #   common/spl/spl_optee.S is ARM32 assembly and fails to compile.
+    #   The SPL_ATF path already passes the OP-TEE entry point from the FIT
+    #   (/fit-images) to BL31, so BL32 only needs to be packed into the FIT.
+}
+
+# rkbin's RV1126BTRUST.ini ships BL32_OPTION SEC=0, which makes make.sh omit
+# BL32 from uboot.img. Set it to 1 so the prebuilt rv1126b_bl32_v1.04.bin is
+# copied to tee.bin and packed into the FIT.
+do_compile:prepend() {
+    trust_ini="${WORKDIR}/rkbin/RKTRUST/RV1126BTRUST.ini"
+    if [ -f "$trust_ini" ]; then
+        sed -i '/^\[BL32_OPTION\]/,/^\[/ s/^SEC=0$/SEC=1/' "$trust_ini"
+    fi
 }
 
 # ---------------------------------------------------------------

@@ -57,6 +57,13 @@ do_compile:prepend() {
     for s in `grep -rIl '^#!.*python' ${S}/scripts`; do
         sed -i -e '1s|^#!.*python[23]*|#!/usr/bin/env python3|' $s
     done
+
+    # OP-TEE bring-up: rv1126b.dtsi ships firmware/optee with status=disabled.
+    # Enable it for this board; U-Boot's FIT will load rv1126b_bl32_v1.04.bin.
+    dts="${S}/arch/arm64/boot/dts/rockchip/rv1126b-alientek-mipi720x1280-ipc.dts"
+    if [ -f "$dts" ] && ! grep -q '^&optee {' "$dts"; then
+        printf '\n/* OP-TEE: enabled for the RV1126B IPC board. */\n&optee {\n\tstatus = "okay";\n};\n' >> "$dts"
+    fi
 }
 
 # ==================================================================
