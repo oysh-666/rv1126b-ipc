@@ -138,6 +138,13 @@ app/third_party/speexdsp-build/
 !app/third_party/rockchip_rknn/lib/*.so
 !app/third_party/rockchip_rknn/lib/*.so.*
 
+# ============ OP-TEE 测试用户态（例外：libteec.so 要进仓库）============
+# optee/prebuilt 由 recipe 直接安装；libteec 是 SDK 提供的运行库材料，
+# 不是本地构建产物。TA 的源码与重编译脚本在 optee/ta、optee/build-test.sh。
+!optee/prebuilt/libteec.so
+!optee/prebuilt/libteec.so.*
+optee/out/
+
 # SpeexDSP 的 autotools 生成缓存（由 configure 重建，不入库）
 app/third_party/speexdsp/autom4te.cache/
 
