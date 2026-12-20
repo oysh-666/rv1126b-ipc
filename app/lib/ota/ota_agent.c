@@ -345,7 +345,7 @@ static int32_t phase_verify(void)
  */
 /**
  * @brief   Is the downloaded package the same version we already run?
- * @return  1 already current (nothing to do); 0 upgrade is meaningful
+ * @return  1 same version (nothing to do); 0 different version (flash it)
  *
  * @par Why the full path needs this
  * The full path used to download and flash unconditionally. That is fine when
@@ -362,7 +362,7 @@ static int32_t phase_verify(void)
  * @note    An unreadable local version returns 0 (do the upgrade): refusing to
  *          upgrade because a file is missing would be the worse failure.
  */
-static int32_t package_is_already_current(void)
+static int32_t package_is_same_version(void)
 {
     char                    ac_cur[OTA_VER_LEN];
     ota_pkg_header_t        st_hdr;
@@ -380,14 +380,15 @@ static int32_t package_is_already_current(void)
         return 0;
     }
 
-    if (ota_version_cmp(st_hdr.ac_version, ac_cur) <= 0)
+    if (0 == ota_version_cmp(st_hdr.ac_version, ac_cur))
     {
-        ota_state_log("package version %s is not newer than the running %s",
-                      st_hdr.ac_version, ac_cur);
+        ota_state_log("package version %s is already the running version",
+                      st_hdr.ac_version);
         return 1;
     }
 
-    ota_state_log("upgrading %s -> %s", ac_cur, st_hdr.ac_version);
+    ota_state_log("switching firmware version %s -> %s", ac_cur,
+                  st_hdr.ac_version);
     return 0;
 }
 
@@ -522,18 +523,18 @@ static int32_t run_one_phase(ota_agent_ctx_t *pst_ctx, int32_t b_reboot)
         case OTA_PHASE_VERIFY:
             s32_ret = phase_verify();
 
-            /* ★ A verified package that is not newer than what we already run
-             *   means there is nothing to do. Without this check the boot check
-             *   re-flashed the device and rebooted on EVERY boot -- which is
-             *   exactly what happened once the full URL was wired up, because
-             *   the decision was made from the wrong version (comparing against
-             *   a stale copy of the version instead of the running one).
+            /* ★ A verified package with the same version as the running one
+             *   means there is nothing to do. Higher and lower versions are both
+             *   installable (version switching is supported; no anti-rollback).
+             *   Without this equality check the boot check re-flashed the
+             *   device and rebooted on EVERY boot -- which is exactly what
+             *   happened once the full URL was wired up.
              *
              *   Clearing the state and deleting the package matters: leaving
              *   them behind keeps ota_state_is_pending() true, so every boot
              *   would report "待续升: 是" and resume into this dead end again. */
             if ((OTA_AGENT_OK == s32_ret) &&
-                (0 != package_is_already_current()))
+                (0 != package_is_same_version()))
             {
                 ota_state_clear();
                 (void)unlink(OTA_PKG_PATH);

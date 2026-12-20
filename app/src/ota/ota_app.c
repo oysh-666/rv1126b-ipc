@@ -123,8 +123,8 @@ typedef enum
 {
     OTA_POLL_NO_CONF = 0,   /**< no ota.conf or no url line yet */
     OTA_POLL_NO_SERVER,     /**< the version query failed */
-    OTA_POLL_UP_TO_DATE,    /**< server answered, nothing newer */
-    OTA_POLL_NO_OP,         /**< that advertised version is not really newer */
+    OTA_POLL_UP_TO_DATE,    /**< server target equals the running version */
+    OTA_POLL_NO_OP,         /**< that target version turned out to be a no-op */
     OTA_POLL_FAILED         /**< an upgrade was attempted and failed */
 } ota_poll_state_t;
 
@@ -147,8 +147,8 @@ static const char *poll_state_name(ota_poll_state_t e_state)
     {
         case OTA_POLL_NO_CONF:   return "no server configured";
         case OTA_POLL_NO_SERVER: return "server unreachable";
-        case OTA_POLL_UP_TO_DATE:return "up to date";
-        case OTA_POLL_NO_OP:     return "advertised version is not newer";
+        case OTA_POLL_UP_TO_DATE:return "target equals current";
+        case OTA_POLL_NO_OP:     return "advertised target is a no-op";
         case OTA_POLL_FAILED:    return "upgrade failed";
         default:                 return "?";
     }
@@ -263,11 +263,11 @@ static int32_t cmd_upgrade(const char *str_server, int32_t b_reboot)
 
     if (OTA_DIFF_UP_TO_DATE == s32_ret)
     {
-        printf("已是最新版本，无需升级。\n");
+        printf("目标版本与当前版本相同，无需切换。\n");
         return 0;
     }
 
-    /* ★ 除了"已是最新"，差分的一切结果都回落全量 ——
+    /* ★ 除了"目标版本与当前相同"，差分的一切结果都回落全量 ——
      *   包括"差分能跑但出错"（而非"用不了"）的情况：
      *   让全量流程给出最终结论，避免把差分环境问题误报成设备升级失败。*/
     if (OTA_DIFF_NEED_FULL != s32_ret)
@@ -334,7 +334,7 @@ static int32_t cmd_upgrade(const char *str_server, int32_t b_reboot)
 
 /** 产品模式：从配置文件读地址并升级（会重启）*/
 /**
- * @brief   One poll: is there something newer to install?
+ * @brief   One poll: does the server target differ from the running version?
  * @param   ps32_poll_sec  out: how long to wait before the next poll
  * @return  what this poll concluded
  *
@@ -383,7 +383,9 @@ static ota_poll_state_t daemon_poll_once(int32_t *ps32_poll_sec)
         return OTA_POLL_FAILED;
     }
 
-    if (ota_version_cmp(ac_latest, ac_cur) <= 0)
+    /* Any different version is a valid switch target: both upgrades and
+     * downgrades are supported. Only an identical version is a no-op. */
+    if (0 == ota_version_cmp(ac_latest, ac_cur))
     {
         return OTA_POLL_UP_TO_DATE;
     }
@@ -394,7 +396,7 @@ static ota_poll_state_t daemon_poll_once(int32_t *ps32_poll_sec)
         return OTA_POLL_NO_OP;
     }
 
-    CAM_LOG("ota_app: server has %s, running %s -- upgrading now",
+    CAM_LOG("ota_app: server target %s, running %s -- switching now",
             ac_latest, ac_cur);
 
     /* One writer at a time: a concurrent confirm must not touch misc while this
@@ -420,14 +422,14 @@ static ota_poll_state_t daemon_poll_once(int32_t *ps32_poll_sec)
     }
 
     /* The upgrade path returned success. That covers both "flashed and about to
-     * reboot" and "verified, then found not newer and skipped". Only the first
-     * is progress; if we are still running, it was the second. */
+     * reboot" and "verified, then found the same version and skipped". Only the
+     * first is progress; if we are still running, it was the second. */
     if (0 != ota_version_get_current(ac_cur, sizeof(ac_cur)))
     {
         return OTA_POLL_UP_TO_DATE;
     }
 
-    if (ota_version_cmp(ac_latest, ac_cur) > 0)
+    if (0 != ota_version_cmp(ac_latest, ac_cur))
     {
         (void)snprintf(sac_tried, sizeof(sac_tried), "%s", ac_latest);
         return OTA_POLL_NO_OP;

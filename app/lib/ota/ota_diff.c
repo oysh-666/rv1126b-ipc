@@ -675,16 +675,19 @@ int32_t ota_diff_upgrade(const char *str_server, int32_t b_reboot)
     }
     CAM_LOG("ota_diff: running version (diff base) = %s", ac_cur);
 
-    /* ---- ③ 已是最新就不用升 ----
+    /* ---- ③ 目标版本等于当前版本才跳过 ----
      *
      * ★★ The comparison MUST be against the RUNNING version.
-     *    Comparing latest against the standby slot makes the device upgrade
-     *    again on every single boot (observed on the board: latest=1.0.2,
-     *    standby=1.0.0 -> re-flash + reboot forever).*/
-    if (ota_version_cmp(ac_latest, ac_cur) <= 0)
+     *    Comparing target against the standby slot makes the device upgrade
+     *    again on every single boot (observed on the board: target=1.0.2,
+     *    standby=1.0.0 -> re-flash + reboot forever).
+     *
+     *    Higher and lower versions are both valid targets: version switching
+     *    intentionally supports rollback. No anti-rollback is enforced. */
+    if (0 == ota_version_cmp(ac_latest, ac_cur))
     {
-        ota_state_log("diff: already running %s (server has %s), nothing to do",
-                      ac_cur, ac_latest);
+        ota_state_log("diff: target %s equals running %s, nothing to do",
+                      ac_latest, ac_cur);
         return OTA_DIFF_UP_TO_DATE;
     }
 

@@ -97,8 +97,10 @@ static uint64_t file_size_of(const char *str_path)
  * @note    v2 包必须带加密扩展与分块密文；这里复用测试打包辅助器
  *          （底层走生产打包模块），本测试只关心升级编排。
  */
-static int32_t make_pkg(const char *str_path,
-                        uint32_t u32_boot_size, uint32_t u32_rootfs_size)
+static int32_t make_pkg_version(const char *str_path,
+                                uint32_t u32_boot_size,
+                                uint32_t u32_rootfs_size,
+                                const char *str_version)
 {
     uint8_t         *pu8_boot = NULL;
     uint8_t         *pu8_rootfs = NULL;
@@ -131,7 +133,7 @@ static int32_t make_pkg(const char *str_path,
     ast_items[1].u32_size = u32_rootfs_size;
     ast_items[1].str_md5_hex = NULL;
 
-    if (0 == ota_test_pkg_write(str_path, "1.0.1", "RV1126B",
+    if (0 == ota_test_pkg_write(str_path, str_version, "RV1126B",
                                 ast_items, 2u))
     {
         s32_ret = 0;
@@ -141,6 +143,16 @@ cleanup:
     free(pu8_boot);
     free(pu8_rootfs);
     return s32_ret;
+}
+
+/**
+ * @brief   旧测试入口：固定 1.0.1 版本的包
+ */
+static int32_t make_pkg(const char *str_path,
+                        uint32_t u32_boot_size, uint32_t u32_rootfs_size)
+{
+    return make_pkg_version(str_path, u32_boot_size, u32_rootfs_size,
+                            "1.0.1");
 }
 
 /**
@@ -1310,6 +1322,53 @@ static void test_no_version_file(void)
     return;
 }
 
+/**
+ * @brief   高/低版本切换：低版本包必须能安装，版本相同则跳过
+ */
+static void test_version_switching(void)
+{
+    ota_state_t st_state;
+
+    printf("\n--- ★★ 高低版本切换 ---\n");
+
+    /* ---- 1) 当前 1.0.0，目标是更低的 0.9.0：必须允许切换 ---- */
+    setup_env(OTA_SLOT_A, 300000u);
+    CHECK(0 == make_pkg_version(OTA_PKG_PATH, 5000u, 8000u, "0.9.0"),
+          "造低版本包失败");
+    CHECK(0 == append_signature(OTA_PKG_PATH), "签名失败");
+
+    (void)memset(&st_state, 0, sizeof(st_state));
+    st_state.s32_phase     = OTA_PHASE_VERIFY;
+    st_state.c_target_slot = OTA_SLOT_B;
+    (void)snprintf(st_state.ac_url, sizeof(st_state.ac_url), "file://local");
+    CHECK(0 == ota_state_save(&st_state), "预置状态失败");
+
+    CHECK(OTA_AGENT_OK == ota_agent_resume(0),
+          "低版本包应允许安装（不做防回滚）");
+    CHECK(OTA_SLOT_B == read_active_slot(),
+          "低版本包安装后应切到目标槽 b，实得 '%c'", read_active_slot());
+
+    /* ---- 2) 当前 1.0.0，目标仍是 1.0.0：必须跳过，不能反复重刷 ---- */
+    setup_env(OTA_SLOT_A, 300000u);
+    CHECK(0 == make_pkg_version(OTA_PKG_PATH, 5000u, 8000u, "1.0.0"),
+          "造同版本包失败");
+    CHECK(0 == append_signature(OTA_PKG_PATH), "签名失败");
+
+    (void)memset(&st_state, 0, sizeof(st_state));
+    st_state.s32_phase     = OTA_PHASE_VERIFY;
+    st_state.c_target_slot = OTA_SLOT_B;
+    (void)snprintf(st_state.ac_url, sizeof(st_state.ac_url), "file://local");
+    CHECK(0 == ota_state_save(&st_state), "预置状态失败");
+
+    CHECK(OTA_AGENT_OK == ota_agent_resume(0),
+          "同版本包应成功但跳过写入");
+    CHECK(OTA_SLOT_A == read_active_slot(),
+          "同版本包不得切槽，仍应为 a，实得 '%c'", read_active_slot());
+
+    cleanup();
+    return;
+}
+
 /* ================================================================ */
 
 int main(void)
@@ -1327,6 +1386,7 @@ int main(void)
 
     test_failure_never_switches_slot();
     test_success_path();
+    test_version_switching();
     test_no_version_file();     /* ★★ 首次部署：无版本文件 */
     test_done_cleared_on_resume();
     test_stale_diff_state_cleared();  /* ★ ②B 差分残局 */

@@ -6,7 +6,7 @@
  *
  * 流程：
  * @code
- *   查服务端最新版本 -> 读【当前运行版本】(= base) -> 下载差分包 -> 验签
+ *   查服务端目标版本 -> 读【当前运行版本】(= base) -> 下载差分包 -> 验签
  *   -> bspatch 从【当前槽】还原三个镜像 -> 比对期望 MD5 -> 写【另一槽】
  *   -> 切槽 -> 重启
  * @endcode
@@ -71,7 +71,7 @@ extern "C" {
 #define OTA_DIFF_ERR_WRITE   (-5)     /**< 写分区失败 */
 #define OTA_DIFF_ERR_IO      (-6)     /**< 本地 IO 失败 */
 #define OTA_DIFF_NEED_FULL   (-7)     /**< ★ 应回落全量升级（非错误）*/
-#define OTA_DIFF_UP_TO_DATE  (-8)     /**< 已是最新版本（无需升级）*/
+#define OTA_DIFF_UP_TO_DATE  (-8)     /**< 目标版本与当前相同（无需切换）*/
 
 /**
  * @brief   差分自测（调试用）：从 base 文件还原并校验，不碰分区

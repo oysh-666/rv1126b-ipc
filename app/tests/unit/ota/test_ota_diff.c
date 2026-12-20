@@ -846,16 +846,17 @@ static void test_up_to_date(void)
      *    结果断言全反 —— 这类"参数顺序约定记错"的失败
      *    很容易被误当成"代码有 bug"，先把契约写清楚。*/
     {
-        /* ★ 判定逻辑是 `ver_cmp(latest, current) <= 0` 表示无需升级。
+        /* ★ 判定逻辑是 `ver_cmp(target, current) == 0` 才跳过；目标低于
+         *   当前也允许切换（不做防回滚）。
          *   比较对象是**当前运行版本**，不是别的槽 —— 用错对象会让设备
-         *   每次开机都升一遍（真机实测过：latest=1.0.2 vs standby=1.0.0，
+         *   每次开机都重刷一遍（真机实测过：target=1.0.2 vs standby=1.0.0，
          *   于是无限重刷重启）。*/
-        CHECK(ota_version_cmp("1.0.2", "1.0.2") <= 0,
-              "最新 == 当前运行 → 应判定无需升级");
-        CHECK(ota_version_cmp("1.0.2", "1.0.3") <= 0,
-              "最新 < 当前运行 → 应判定无需升级（不降级）");
-        CHECK(ota_version_cmp("1.0.2", "1.0.1") > 0,
-              "最新 > 当前运行 → 应升级");
+        CHECK(0 == ota_version_cmp("1.0.2", "1.0.2"),
+              "目标 == 当前运行 → 应判定无需切换");
+        CHECK(0 != ota_version_cmp("1.0.2", "1.0.3"),
+              "目标 < 当前运行 → 应允许切换（支持降级）");
+        CHECK(0 != ota_version_cmp("1.0.2", "1.0.1"),
+              "目标 > 当前运行 → 应允许切换（支持升级）");
     }
 
     return;
@@ -1399,6 +1400,48 @@ static void test_commit_standby(void)
     return;
 }
 
+/* ================================================================
+ * ⑥B ★★ 目标版本低于当前版本：不能判成 UP_TO_DATE
+ * ================================================================ */
+
+static void test_diff_allows_lower_target(void)
+{
+    char    ac_srv[64];
+    int32_t s32_ret;
+    FILE   *pst_ver;
+
+    printf("\n--- ⑥B ★★ 差分目标版本低于当前版本 ---\n");
+
+    cleanup();
+
+    pst_ver = fopen(OTA_CUR_VER_PATH, "w");
+    CHECK(NULL != pst_ver, "写当前版本文件应成功");
+    if (NULL != pst_ver)
+    {
+        (void)fputs("10.0.0\n", pst_ver);
+        (void)fclose(pst_ver);
+    }
+    make_misc_min(OTA_SLOT_A);
+    (void)remove(T_PKG_PATH);
+
+    if (g_s32_srv_pid <= 0)
+    {
+        printf("  SKIP 版本服务器未起（无法测到该分支）\n");
+        cleanup();
+        return;
+    }
+
+    (void)snprintf(ac_srv, sizeof(ac_srv), "http://127.0.0.1:%u",
+                   (unsigned)OTA_DIFF_TEST_SRV_PORT);
+    s32_ret = ota_diff_upgrade(ac_srv, 0);
+    CHECK(OTA_DIFF_UP_TO_DATE != s32_ret,
+          "目标 9.9.9 < 当前 10.0.0 时应尝试切换，不能返回 UP_TO_DATE（实得 %d）",
+          s32_ret);
+
+    cleanup();
+    return;
+}
+
 /* ================================================================ */
 
 int main(void)
@@ -1447,6 +1490,7 @@ int main(void)
 
     test_need_full_when_no_current_version();
     test_need_full_when_server_down();
+    test_diff_allows_lower_target();
     test_up_to_date();
     test_commit_standby();      /* ★ ⑦ base = 当前运行版本 */
 
